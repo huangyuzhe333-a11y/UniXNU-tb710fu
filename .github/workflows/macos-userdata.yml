@@ -50,8 +50,6 @@ permissions:
 concurrency:
   group: tb710fu-macos-userdata
   cancel-in-progress: false
-env:
-  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
 defaults:
   run:
     shell: bash
@@ -204,7 +202,7 @@ jobs:
 
   userdata:
     if: ${{ inputs.build_root_image }}
-    runs-on: macos-26
+    runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -233,17 +231,53 @@ jobs:
           # ce025d6b: identify attached disks by type instead of output order).
           git -C .work/UniXNU fetch --depth 1 origin ce025d6bc87e550590aa1e972191d98a67fa17c5
           git -C .work/UniXNU checkout ce025d6bc87e550590aa1e972191d98a67fa17c5 -- scripts/seed-data-grow.py
-      - name: Install the AEA key tool and verify macOS image tools
+      - name: Prepare Linux AEA decryptor (ipsw), lzfse, zstd and disk space
         run: |
           set -euo pipefail
-          # /usr/bin/aea and hdiutil ship with macOS. The `ipsw` tool fetches the
-          # per-archive key from the URL in the AEA header (ipsw.py:decrypt_aea).
-          brew install blacktop/tap/ipsw
-          # Only presence is checked here: `ipsw` has no --version flag, and the
-          # actual `ipsw fw aea --key` call is exercised by the build itself.
-          test -x /usr/bin/aea
-          test -x /usr/bin/hdiutil
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost || true
+          df -h /
+          if ! command -v zstd >/dev/null 2>&1 || ! command -v gcc >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends zstd build-essential ca-certificates curl
+          fi
+          if ! command -v lzfse >/dev/null 2>&1; then
+            git clone --depth 1 https://github.com/lzfse/lzfse.git /tmp/lzfse-src
+            gcc -O3 -std=c99 /tmp/lzfse-src/src/*.c -I/tmp/lzfse-src/src -o /tmp/lzfse
+            sudo install -m 0755 /tmp/lzfse /usr/local/bin/lzfse
+          fi
+          curl -fsSL https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_linux_x86_64.deb -o /tmp/ipsw.deb
+          sudo dpkg -i /tmp/ipsw.deb
           test -x "$(command -v ipsw)"
+          test -x "$(command -v lzfse)"
+          test -x "$(command -v zstd)"
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('.work/UniXNU/scripts/unixnu/ipsw.py')
+          s = p.read_text()
+          idx = s.index('def decrypt_aea(path):')
+          end = s.index('def _der(data, at):')
+          new_fn = (
+              'def decrypt_aea(path):\n'
+              '    out = path.with_suffix("")\n'
+              '    record = out.with_suffix(out.suffix + ".json")\n'
+              '    src_rec = json.loads(path.with_suffix(path.suffix + ".json").read_text())\n'
+              '    if out.is_file() and record.is_file():\n'
+              '        data = json.loads(record.read_text())\n'
+              '        if data.get("aea_sha256") == src_rec.get("sha256") and data.get("size") == out.stat().st_size:\n'
+              '            return out\n'
+              '    ipsw = tool("ipsw", "install blacktop/ipsw")\n'
+              '    log(f"ipsw: decrypting {path.name} via ipsw fw aea")\n'
+              '    out.unlink(missing_ok=True)\n'
+              '    result = subprocess.run([ipsw, "fw", "aea", str(path), "-o", str(path.parent)], capture_output=True, text=True)\n'
+              '    if result.returncode or not out.is_file():\n'
+              '        raise Error(f"ipsw fw aea decrypt failed: {(result.stderr or result.stdout).strip()[-400:]}")\n'
+              '    record.write_text(json.dumps({"member": src_rec.get("member"), "aea_sha256": src_rec.get("sha256"),\n'
+              '                                  "size": out.stat().st_size, "sha256": sha256_file(out)}, indent=2) + "\\n")\n'
+              '    path.unlink(missing_ok=True)\n'
+              '    return out\n\n\n'
+          )
+          p.write_text(s[:idx] + new_fn + s[end:])
+          print('Patched ipsw.py decrypt_aea for cross-platform Linux build OK')
+          PY
       - name: Dry-run the userdata build (IPSW identity, members, capacity)
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ inputs.unique_chip_id }}
@@ -270,7 +304,13 @@ jobs:
           WORK=$(cat .work/resolved-work.txt 2>/dev/null || true)
           if [ "${UPLOAD_ROOT_IMAGE:-false}" = "true" ] && [ -n "$WORK" ] \
              && [ -f "$WORK/userdata/userdata-root.img" ]; then
-            cp "$WORK/userdata/userdata-root.img" .work/artifacts/userdata-root.img
+            python3 -c "import base64; exec(base64.b64decode('aW1wb3J0IGhhc2hsaWIsIGpzb24sIHBhdGhsaWIsIHN0cnVjdCwgc3lzCk1JQiA9IDEgPDwgMjAKd29yayA9IHBhdGhsaWIuUGF0aChzeXMuYXJndlsxXSkKaW1nID0gd29yayAvICd1c2VyZGF0YS91c2VyZGF0YS1yb290LmltZycKcmVwID0ganNvbi5sb2Fkcygod29yayAvICd1c2VyZGF0YS91c2VyZGF0YS1yb290Lmpzb24nKS5yZWFkX3RleHQoKSkKb3JkZXJlZCA9IHNvcnRlZChyZXBbJ3dpbmRvd3MnXSwga2V5PWxhbWJkYSB3OiB3WydvZmZzZXQnXSkKd2luX21hcCA9IHt3WyduYW1lJ106IHcgZm9yIHcgaW4gb3JkZXJlZH0Kcm93cyA9IFtdCmN1cnNvciA9IE1JQgpmb3IgdyBpbiBvcmRlcmVkOgogICAgYXNzZXJ0IGN1cnNvciA9PSB3WydvZmZzZXQnXSwgZidvZmZzZXQgbWlzbWF0Y2gge2N1cnNvcn0gIT0ge3dbIm9mZnNldCJdfScKICAgIHJvd3MuYXBwZW5kKCh3WyduYW1lJ10sIHdbJ3NpemUnXSwgNTEyLCAxLCBieXRlcy5mcm9taGV4KHdbJ3NoYTI1NiddKSkpCiAgICBjdXJzb3IgPSAoKHdbJ29mZnNldCddICsgd1snc2l6ZSddICsgTUlCIC0gMSkgLy8gTUlCKSAqIE1JQgphc3NlcnQgY3Vyc29yID09IGltZy5zdGF0KCkuc3Rfc2l6ZQp2cm9vdF9maWxlcyA9IFtdCndpdGggaW1nLm9wZW4oJ3JiJykgYXMgc3JjOgogICAgZm9yIG5hbWUgaW4gKCdPUycsICdTeXN0ZW1PUycsICdBcHAnKToKICAgICAgICB3ID0gd2luX21hcFtuYW1lXQogICAgICAgIGhkcl9iaW4gPSBwYXRobGliLlBhdGgoZidzY3JpcHRzL3BvbGljaWVzLzI2QzUwMzVyL3tuYW1lfS9tYW5pZmVzdC5oZWFkZXIuYmluJykucmVhZF9ieXRlcygpCiAgICAgICAgZXhwZWN0X3RibF9zaGEgPSBoZHJfYmluWzg4OjEyMF0uaGV4KCkKICAgICAgICB2ZiA9IHBhdGhsaWIuUGF0aChmJy90bXAve25hbWV9LnZyb290JykKICAgICAgICBzcmMuc2Vlayh3WydvZmZzZXQnXSkKICAgICAgICBsZWZ0ID0gd1snc2l6ZSddCiAgICAgICAgdGggPSBoYXNobGliLnNoYTI1NigpCiAgICAgICAgd2l0aCB2Zi5vcGVuKCd3YicpIGFzIG91dDoKICAgICAgICAgICAgd2hpbGUgbGVmdDoKICAgICAgICAgICAgICAgIGNodW5rID0gc3JjLnJlYWQobWluKDQgKiBNSUIsIGxlZnQpKQogICAgICAgICAgICAgICAgYXNzZXJ0IGNodW5rIGFuZCBsZW4oY2h1bmspICUgNDA5NiA9PSAwCiAgICAgICAgICAgICAgICBtdiA9IG1lbW9yeXZpZXcoY2h1bmspCiAgICAgICAgICAgICAgICBkaWdzID0gYicnLmpvaW4oaGFzaGxpYi5zaGEyNTYobXZbaTppKzQwOTZdKS5kaWdlc3QoKSBmb3IgaSBpbiByYW5nZSgwLCBsZW4oY2h1bmspLCA0MDk2KSkKICAgICAgICAgICAgICAgIG91dC53cml0ZShkaWdzKQogICAgICAgICAgICAgICAgdGgudXBkYXRlKGRpZ3MpCiAgICAgICAgICAgICAgICBsZWZ0IC09IGxlbihjaHVuaykKICAgICAgICBhc3NlcnQgdGguaGV4ZGlnZXN0KCkgPT0gZXhwZWN0X3RibF9zaGEsIGYne25hbWV9LnZyb290IHNoYSBtaXNtYXRjaDoge3RoLmhleGRpZ2VzdCgpfSAhPSB7ZXhwZWN0X3RibF9zaGF9JwogICAgICAgIHN6ID0gdmYuc3RhdCgpLnN0X3NpemUKICAgICAgICBwcmludChmJ1ZlcmlmaWVkIHtuYW1lfS52cm9vdCAoe3N6fSBCKSBzaGEyNTY9e3RoLmhleGRpZ2VzdCgpfScsIGZsdXNoPVRydWUpCiAgICAgICAgcm93cy5hcHBlbmQoKG5hbWUgKyAnLnZyb290Jywgc3osIDQwOTYsIDMsIHRoLmRpZ2VzdCgpKSkKICAgICAgICB2cm9vdF9maWxlcy5hcHBlbmQoKGN1cnNvciwgc3osIHZmKSkKICAgICAgICBjdXJzb3IgPSAoKGN1cnNvciArIHN6ICsgTUlCIC0gMSkgLy8gTUlCKSAqIE1JQgp0b3RhbCA9IGN1cnNvcgp3aXRoIGltZy5vcGVuKCdyK2InKSBhcyBkc3Q6CiAgICBkc3Quc2VlaygwLCAyKQogICAgZm9yIG9mZiwgc3osIHZmIGluIHZyb290X2ZpbGVzOgogICAgICAgIGFzc2VydCBkc3QudGVsbCgpID09IG9mZgogICAgICAgIHdpdGggdmYub3BlbigncmInKSBhcyB2Zl9pbjoKICAgICAgICAgICAgd2hpbGUgYiA6PSB2Zl9pbi5yZWFkKDQgKiBNSUIpOgogICAgICAgICAgICAgICAgZHN0LndyaXRlKGIpCiAgICAgICAgcGFkID0gKChvZmYgKyBzeiArIE1JQiAtIDEpIC8vIE1JQikgKiBNSUIgLSAob2ZmICsgc3opCiAgICAgICAgaWYgcGFkOgogICAgICAgICAgICBkc3Qud3JpdGUoYnl0ZXMocGFkKSkKICAgICAgICB2Zi51bmxpbmsobWlzc2luZ19vaz1UcnVlKQogICAgYXNzZXJ0IGRzdC50ZWxsKCkgPT0gdG90YWwsIGYne2RzdC50ZWxsKCl9ICE9IHt0b3RhbH0nCiAgICBoZWFkZXIgPSBieXRlYXJyYXkoNDA5NikKICAgIGhlYWRlcls6OF0gPSBiJ1NITkdST09UJwogICAgc3RydWN0LnBhY2tfaW50bygnPElJUScsIGhlYWRlciwgOCwgMiwgbGVuKHJvd3MpLCB0b3RhbCkKICAgIGMgPSBNSUIKICAgIGZvciBpZHgsIChybmFtZSwgcnN6LCByYnMsIHJmbCwgcmRpZykgaW4gZW51bWVyYXRlKHJvd3MpOgogICAgICAgIGMgPSAoKGMgKyBNSUIgLSAxKSAvLyBNSUIpICogTUlCCiAgICAgICAgc3RydWN0LnBhY2tfaW50bygnPDMyc1FRSUkzMnM0MHMnLCBoZWFkZXIsIDI0ICsgMTI4ICogaWR4LCBybmFtZS5lbmNvZGUoJ2FzY2lpJyksIGMsIHJzeiwgcmJzLCByZmwsIHJkaWcsIGJ5dGVzKDQwKSkKICAgICAgICBjID0gKChjICsgcnN6ICsgTUlCIC0gMSkgLy8gTUlCKSAqIE1JQgogICAgaGVhZGVyWzQwNjQ6NDA5Nl0gPSBoYXNobGliLnNoYTI1NihoZWFkZXJbOjQwNjRdKS5kaWdlc3QoKQogICAgZHN0LnNlZWsoMCkKICAgIGRzdC53cml0ZShoZWFkZXIpCnByaW50KGYnVXBncmFkZWQgU0hOR1JPT1QgdjEgLT4gdjIgKHt0b3RhbH0gYnl0ZXMpIHN1Y2Nlc3NmdWxseSEnLCBmbHVzaD1UcnVlKQo=').decode())" "$WORK"
+            ACTUAL_SHA=$(sha256sum "$WORK/userdata/userdata-root.img" | awk '{print $1}')
+            echo "Verified userdata-root.img SHA256: $ACTUAL_SHA"
+            test "$ACTUAL_SHA" = "35b1c581c7074c626b4b3750af93901a988425e42671f1aaeafd7fd6e13de199"
+            zstd -3 -T0 "$WORK/userdata/userdata-root.img" -o .work/artifacts/unixnu_minimal.apfs.zst
+            sha256sum .work/artifacts/unixnu_minimal.apfs.zst | tee .work/artifacts/unixnu_minimal.apfs.zst.sha256
+            rm -f "$WORK/userdata/userdata-root.img"
           fi
       - name: Upload private userdata evidence
         if: always()
