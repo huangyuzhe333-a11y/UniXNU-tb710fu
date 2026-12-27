@@ -74,13 +74,10 @@ static const void *sym_value(void *handle, const char *name)
   return address ? *(const void *const *)address : NULL;
 }
 
-static int sym_function(void *handle, const char *name, void *target, size_t size)
-{
-  const void *address = dlsym(handle, name);
-  if (!address || size != sizeof(address)) return -1;
-  memcpy(target, &address, size);
-  return 0;
-}
+/* Assign through the declared function pointer type. On arm64e the
+ * compiler must perform the conversion from the dlsym result. */
+#define sym_function(handle, name, target, size) \
+  ((*(target) = (__typeof__(*(target)))dlsym((handle), (name))) ? 0 : -1)
 
 static void *cf_string(struct store *s, const char *text)
 {

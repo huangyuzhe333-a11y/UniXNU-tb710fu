@@ -286,7 +286,12 @@ static int associate(struct cfg80211_registered_device *rdev, const struct nw_co
     else if (pairwise)
       wpa_versions = NL80211_WPA_VERSION_2;
   }
-  struct cfg80211_assoc_request assoc_request = { .link_id = -1, .use_mfp = mfp };
+  /* Avoid mac80211 EHT/HE beacon mode-change disconnect loop on Wi-Fi 7 APs. */
+  struct cfg80211_assoc_request assoc_request = {
+    .link_id = -1,
+    .use_mfp = mfp,
+    .flags = ASSOC_REQ_DISABLE_EHT,
+  };
   assoc_request.bss = find_bss(rdev, request);
   if (!assoc_request.bss) return -ENOENT;
   assoc_request.ie = nw_control_get(request, NW_CONTROL_ATTR_IE, &assoc_request.ie_len);
