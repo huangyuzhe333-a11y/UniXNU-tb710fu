@@ -19,15 +19,19 @@ defaults:
 
 jobs:
   build-touch-suite:
-    runs-on: macos-26
-    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26-intel, macos-26]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
-      - name: Select Xcode 26.6 and verify toolchain
+      - name: Select Xcode 26 and verify toolchain
         id: xcode
         run: |
           set -euo pipefail
@@ -48,16 +52,14 @@ jobs:
           xcodebuild -version
           SDK="$(xcrun --sdk macosx --show-sdk-path)"
           echo "SDK=$SDK"
-          echo "AIMP=$DEV_DIR/Toolchains/XcodeDefault.xctoolchain/usr/bin/appintentsmetadataprocessor"
           ls -l "$DEV_DIR/Toolchains/XcodeDefault.xctoolchain/usr/bin/appintentsmetadataprocessor"
 
-      - name: Build OPDTouchControl, OPDUnlock, tb710fu-power-mode and OPDPenBridge
+      - name: Build OPDTouchControl, OPDUnlock, tb710fu-power-mode and OPDPenBridge (arm64)
         env:
           OPD_CODESIGN_ID: "-"
         run: |
           set -euo pipefail
           DEV_DIR="${{ steps.xcode.outputs.dev_dir }}"
-          # Patch hardcoded /Applications/Xcode.app/Contents/Developer in runner checkout only
           python3 - "$DEV_DIR" <<'PY'
           import pathlib, sys
           dev_dir = sys.argv[1]
@@ -122,25 +124,34 @@ jobs:
           chmod 644 "$PKG/OPDPenBridge/org.unixnu.opd-pen-bridge.plist"
           codesign --verify --deep --strict "$PKG/OPDPenBridge/OPDPenBridge.app"
 
-          echo "=== [5/5] Staging verified sensors.pack & creating archive ==="
+          echo "=== [5/5] Verifying arm64 slices, sensors.pack & creating archive ==="
+          BINS=(
+            "$PKG/OPDTouchControl/OPDTouchControl.app/Contents/MacOS/OPDTouchControl"
+            "$PKG/OPDTouchControl/OPDTouchControl.app/Contents/PlugIns/OPDTouchControlWidget.appex/Contents/MacOS/OPDTouchControlWidget"
+            "$PKG/OPDUnlock/OPDUnlockPlugin.bundle/Contents/MacOS/OPDUnlockPlugin"
+            "$PKG/OPDUnlock/opd-unlockd"
+            "$PKG/OPDUnlock/opd-unlock-ctl"
+            "$PKG/power-mode/tb710fu-power-mode"
+            "$PKG/OPDPenBridge/OPDPenBridge.app/Contents/MacOS/OPDPenBridge"
+          )
+          for b in "${BINS[@]}"; do
+            ARCHS="$(lipo -archs "$b")"
+            echo "ARCH [$ARCHS]: $b"
+            test "$ARCHS" = "arm64"
+          done
+
           test "$(shasum -a 256 assets/verified/sensors.pack | awk '{print $1}')" = "27afc7f883ec2eaef81379093297fc6e9cc110fa814e18f23c62bede095e3c52"
           install -m 644 assets/verified/sensors.pack "$PKG/sensors/sensors.pack"
 
           mkdir -p "$WORK/release"
           {
             echo "Commit: $(git rev-parse HEAD)"
-            echo "Runner: $(sw_vers -productName) $(sw_vers -productVersion) ($(sw_vers -buildVersion)) $(uname -m)"
+            echo "RunnerLabel: ${{ matrix.runner }}"
+            echo "Host: $(sw_vers -productName) $(sw_vers -productVersion) ($(sw_vers -buildVersion)) $(uname -m)"
             xcodebuild -version
             echo "SDK: $SDK"
             echo "--- Binaries ---"
-            file \
-              "$PKG/OPDTouchControl/OPDTouchControl.app/Contents/MacOS/OPDTouchControl" \
-              "$PKG/OPDTouchControl/OPDTouchControl.app/Contents/PlugIns/OPDTouchControlWidget.appex/Contents/MacOS/OPDTouchControlWidget" \
-              "$PKG/OPDUnlock/OPDUnlockPlugin.bundle/Contents/MacOS/OPDUnlockPlugin" \
-              "$PKG/OPDUnlock/opd-unlockd" \
-              "$PKG/OPDUnlock/opd-unlock-ctl" \
-              "$PKG/power-mode/tb710fu-power-mode" \
-              "$PKG/OPDPenBridge/OPDPenBridge.app/Contents/MacOS/OPDPenBridge"
+            file "${BINS[@]}"
             echo "--- Metadata.appintents ---"
             ls -la "$PKG/OPDTouchControl/OPDTouchControl.app/Contents/PlugIns/OPDTouchControlWidget.appex/Contents/Resources/Metadata.appintents"
           } | tee "$WORK/release/build-info.txt"
@@ -156,6 +167,6 @@ jobs:
       - name: Upload built touch suite archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: tb710fu-touch-suite-1538fec-arm64-${{ github.run_id }}
+          name: tb710fu-touch-suite-1538fec-arm64-${{ matrix.runner }}-${{ github.run_id }}
           path: .work/touch-suite-out/release/
           retention-days: 14
