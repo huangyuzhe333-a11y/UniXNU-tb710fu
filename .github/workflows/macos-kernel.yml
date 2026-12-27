@@ -22,7 +22,7 @@ defaults:
     shell: bash
 jobs:
   kernel:
-    runs-on: macos-26-intel
+    runs-on: macos-26
     timeout-minutes: 90
     steps:
       - name: Check out the private device project
@@ -76,7 +76,7 @@ jobs:
           "$llvm/bin/llvm-objcopy" --version
           export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
           brew list --versions
-          if [ ! -e /usr/local/opt/libyaml/lib/libyaml-0.2.dylib ]; then
+          if [ ! -e $(brew --prefix)/opt/libyaml/lib/libyaml-0.2.dylib ]; then
             brew install --ignore-dependencies libyaml
           fi
           brew install --ignore-dependencies --force-bottle lld@20 dtc
