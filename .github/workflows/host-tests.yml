@@ -50,3 +50,11 @@ jobs:
           name: host-tests-junit
           path: ${{ runner.temp }}/host-tests-junit.xml
           if-no-files-found: ignore
+      - name: Run PR 62 Wi-Fi offline tests with locked dependency
+        run: |
+          set -euo pipefail
+          mkdir -p drivers/Ath12kWifi/deps
+          archive=drivers/Ath12kWifi/deps/wpa_supplicant-2.12.tar.gz
+          curl --fail --location --retry 2 --max-time 60 https://w1.fi/releases/wpa_supplicant-2.12.tar.gz -o "$archive"
+          echo "08e23937e16d0155e55cab2b51f51fbe10d80a1aa91c4e15442645059b737ef6  $archive" | sha256sum -c -
+          python3 -m unittest discover -s tests -p 'test_tb710fu_wifi*.py' -v
