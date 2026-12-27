@@ -27,7 +27,7 @@ bool native_aks_state_enabled(void)
 
 uint32_t native_aks_lock_state(void)
 {
-    uint32_t v = 3; /* 3 = no passcode (default for macOS bring-up) */
+    uint32_t v = 0; /* 0 = unlocked on macOS (UniXNU-sheng PR#144) */
     (void)PE_parse_boot_argn("aks-sls", &v, sizeof(v));
     return v;
 }

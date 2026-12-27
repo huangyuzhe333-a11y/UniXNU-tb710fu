@@ -116,7 +116,6 @@ kernel_args = [
   "disable-watchdogd=1",
   "-wdt_no_pmu",
   "aks=1",
-  "aks-sls=3",
   "acm_fastsim=1",
   "vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd",
   "no-lc=1",

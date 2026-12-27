@@ -22,7 +22,11 @@ defaults:
     shell: bash
 jobs:
   kernel:
-    runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26-intel, macos-26]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
       - name: Check out the private device project
@@ -285,7 +289,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: tb710fu-${{ inputs.stage }}-${{ github.run_id }}
+          name: tb710fu-${{ inputs.stage }}-${{ matrix.runner }}-${{ github.run_id }}
           path: .work/artifacts/
           if-no-files-found: warn
           include-hidden-files: false
