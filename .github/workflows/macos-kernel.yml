@@ -75,8 +75,12 @@ jobs:
           test -x "$llvm/bin/llvm-objcopy"
           "$llvm/bin/llvm-objcopy" --version
           export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
-          brew install --force-bottle lld@20 dtc
-          brew install mtools
+          brew list --versions
+          if [ ! -e /usr/local/opt/libyaml/lib/libyaml-0.2.dylib ]; then
+            brew install --ignore-dependencies libyaml
+          fi
+          brew install --ignore-dependencies --force-bottle lld@20 dtc
+          brew install --ignore-dependencies mtools
           lld=$(brew --prefix lld@20)
           for tool in llvm lld; do
             if [ ! -e "$(brew --prefix "$tool")" ]; then
@@ -87,7 +91,7 @@ jobs:
           echo "$lld/bin" >> "$GITHUB_PATH"
           "$lld/bin/ld64.lld" --version
           if ! command -v unifdef >/dev/null; then
-            brew install unifdef
+            brew install --ignore-dependencies --force-bottle unifdef
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
           fi
           xcodebuild -version
