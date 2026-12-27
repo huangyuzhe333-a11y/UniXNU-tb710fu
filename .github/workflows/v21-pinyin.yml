@@ -1,0 +1,54 @@
+name: V21 OPD Pinyin
+on:
+  push:
+    branches: [build-v21-tb710fu-20261227]
+    paths: ['.github/workflows/v21-pinyin.yml','tools/tb710fu-touch-suite/OPDInputMethod/**']
+permissions:
+  contents: read
+jobs:
+  pinyin:
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      OPD_CODESIGN_ID: '-'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build and validate arm64 input method
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          export DEVELOPER_DIR="$(ls -d /Applications/Xcode_26*.app/Contents/Developer | sort -V | tail -1)"
+          xcodebuild -version
+          brew install librime
+          export RIME_PREFIX="$(brew --prefix librime)"
+          export RIME_ICE_DIR="$PWD/inputs/rime/rime-ice"
+          git init -q "$RIME_ICE_DIR"
+          git -C "$RIME_ICE_DIR" fetch --depth 1 https://github.com/iDvel/rime-ice.git 1b6b7d8f02889df9a7fb17e6597bcb4b3835c8f9
+          git -C "$RIME_ICE_DIR" checkout --detach FETCH_HEAD
+          script=tools/tb710fu-touch-suite/OPDInputMethod/build_and_install.sh
+          sed -i '' "s|/Applications/Xcode.app/Contents/Developer|$DEVELOPER_DIR|g" "$script"
+          bash "$script"
+          cd out/OPDInputMethod
+          app=OPDInputMethod.app
+          codesign --verify --deep --strict "$app"
+          plutil -lint "$app/Contents/Info.plist"
+          test -s "$app/Contents/SharedSupport/rime_ice.schema.yaml"
+          test -s "$app/Contents/SharedSupport/build/rime_ice.table.bin" || { tail -40 /tmp/opd-rime-deploy.log; exit 1; }
+          for x in "$app"/Contents/MacOS/* "$app"/Contents/Frameworks/*.dylib "$app"/Contents/Frameworks/rime-plugins/*.dylib; do
+            [ -f "$x" ] || continue
+            lipo "$x" -verify_arch arm64
+            if otool -L "$x" | grep -E '(/opt/homebrew/|/usr/local/)'; then exit 1; fi
+          done
+          COPYFILE_DISABLE=1 tar -czf OPDInputMethod.tar.gz "$app"
+          shasum -a 256 OPDInputMethod.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: OPDInputMethod-arm64
+          path: out/OPDInputMethod/OPDInputMethod.tar.gz
+          if-no-files-found: error
+          retention-days: 3
