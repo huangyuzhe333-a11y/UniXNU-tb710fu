@@ -10,7 +10,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: tb710fu-pr62-1538fec
+  group: tb710fu-pr62-1538fec-intel20
   cancel-in-progress: false
 env:
   HOMEBREW_NO_AUTO_UPDATE: 1
@@ -68,9 +68,24 @@ jobs:
           path: ~/Library/Caches/Homebrew
           key: brew-bottles-macos26-llvm-lld-mtools-dtc-unifdef-v1
       - name: Install the official host tools
+        timeout-minutes: 6
         run: |
           set -euo pipefail
-          brew install llvm lld mtools dtc
+          llvm=$(brew --prefix llvm@20)
+          test -x "$llvm/bin/llvm-objcopy"
+          "$llvm/bin/llvm-objcopy" --version
+          export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          brew install --force-bottle lld@20 dtc
+          brew install mtools
+          lld=$(brew --prefix lld@20)
+          for tool in llvm lld; do
+            if [ ! -e "$(brew --prefix "$tool")" ]; then
+              ln -s "$(brew --prefix "$tool@20")" "$(brew --prefix "$tool")"
+            fi
+          done
+          echo "$llvm/bin" >> "$GITHUB_PATH"
+          echo "$lld/bin" >> "$GITHUB_PATH"
+          "$lld/bin/ld64.lld" --version
           if ! command -v unifdef >/dev/null; then
             brew install unifdef
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
