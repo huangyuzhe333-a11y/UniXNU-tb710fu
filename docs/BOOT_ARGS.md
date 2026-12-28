@@ -10,12 +10,21 @@ Use `python3 tools/tb710fu_bootargs.py --check` for the current board or add
 On the v15 development kernel, dropping the former selected mode 2 with a
 120000-tick threshold (5 ms). The corrected v15 boot read back both modes as 0.
 
-The board uses 1014 bytes. Adding ALS would require 1028 bytes. The loader
-omits the redundant `fb-gamma=2` only when needed for ALS, after checking the
-board settings. The generated `native_legacy_gamma_mode()` already defaults to
-2. The tablet read back all 1017 bytes and `DefaultColorSpaceIsSRGB=Yes`.
-Verify `kern.bootargs` and `kern.sched_preemption_disable_debug_mode` on each
-new image. Use `kern.tb710fu_als_status` to check the current sensor service.
+The current `board.toml` takes 962 bytes, or 976 with `tb710fu-als=1`.
+The two-volume-key Accessibility Shortcuts gesture defaults to enabled.
+To turn it off, add `tb710fu-accessibility-keys=0` (991 bytes in total, or
+1005 with ALS). Check the exact configuration before packaging:
+
+```sh
+python3 tools/tb710fu_bootargs.py --check --extra 'tb710fu-als=1 tb710fu-accessibility-keys=0'
+```
+
+All four variants keep `fb-gamma=2` and both timeout settings. The loader can
+omit the redundant gamma argument when an ALS configuration would otherwise
+reach the 1020-byte limit. The older 1017-byte ALS readback and
+`DefaultColorSpaceIsSRGB=Yes` belong to the earlier profile. Verify
+`kern.bootargs`, `kern.sched_preemption_disable_debug_mode` and
+`kern.tb710fu_als_status` on each new image.
 
 ## 1. Historical graphical desktop baseline (`pl93` / `pl94`, 5 GiB RAM)
 
@@ -119,6 +128,7 @@ tb710fu-touch=3 tb710fu-keys=1
 | Name | Type | Default | Layer | Diag | Driver | Description |
 |---|---|---|---|---|---|---|
 | `tb710fu-144hz` | `u32` | `1` | L1 | no | `GopDisplaySupport.cpp` | Enable 144 Hz HFP-DFPS display mode support. |
+| `tb710fu-accessibility-keys` | `u32` | `1` | L1 | no | `Tb710fuInput` | Hold both volume keys for Accessibility Shortcuts. Set to 0 to disable. |
 | `tb710fu-als` | `u32` | `0` | L1.5 | no | `Tb710fuSensors,Tb710fuAdsp,Tb710fuInput` | Enable STK6B9X ambient light sensor and CoreBrightness auto-brightness. |
 | `tb710fu-backlight` | `u32` | `0` | L1 | no | `GopDisplaySupport.cpp,Tb710fuInput` | Dual SY7758 panel backlight control mode (2 = active board profile). |
 | `tb710fu-bt-bdaddr` | `string` | *(unset)* | L1.5 | no | `Tb710fuBluetooth` | Override WCN7850 Bluetooth MAC address (XX:XX:XX:XX:XX:XX). |

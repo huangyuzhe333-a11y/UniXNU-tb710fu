@@ -12,6 +12,15 @@ diagnostic = false
 description = "Enable 144 Hz HFP-DFPS display mode support."
 
 [[bootarg]]
+name = "tb710fu-accessibility-keys"
+type = "u32"
+default = "1"
+driver = "Tb710fuInput"
+layer = "L1"
+diagnostic = false
+description = "Hold both volume keys for Accessibility Shortcuts. Set to 0 to disable."
+
+[[bootarg]]
 name = "tb710fu-als"
 type = "u32"
 default = "0"

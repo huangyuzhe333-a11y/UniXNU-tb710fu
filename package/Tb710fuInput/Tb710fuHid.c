@@ -333,73 +333,41 @@ const unsigned tb710fu_hid_pen_descriptor_bytes =
 const unsigned tb710fu_hid_pogo_mouse_descriptor_bytes =
     (unsigned)(sizeof(tb710fu_hid_pogo_mouse_descriptor) / sizeof(tb710fu_hid_pogo_mouse_descriptor[0]));
 
-/* ---- bit writer ---- */
-
-struct bit_writer {
-    uint8_t *report;
-    size_t bytes;
-    unsigned bit;
-    int overflow;
-};
-
-static void put_bits(struct bit_writer *writer, uint32_t value, unsigned bits)
-{
-    unsigned i;
-
-    for (i = 0u; i < bits; ++i) {
-        const unsigned index = writer->bit >> 3;
-        const unsigned offset = writer->bit & 7u;
-
-        if (index >= writer->bytes) {
-            writer->overflow = 1;
-            return;
-        }
-        if ((value >> i) & 1u) writer->report[index] |= (uint8_t)(1u << offset);
-        writer->bit++;
-    }
-}
-
 /* ---- report writers ---- */
+
+/* The descriptor pads the two switch bits to a byte. Each contact then
+ * has a byte-aligned ID and two little-endian 16-bit coordinates. Write
+ * only the supplied contacts. The zeroed tail represents unused slots. */
+enum { touch_slot_bytes = 6u };
+_Static_assert(1u + touch_slot_bytes * TB710FU_HID_TOUCH_MAX_CONTACTS ==
+               TB710FU_HID_TOUCH_PAYLOAD_BYTES, "touch slots plus contact count");
+_Static_assert(1u + TB710FU_HID_TOUCH_PAYLOAD_BYTES == TB710FU_HID_TOUCH_BYTES,
+               "touch report ID plus payload");
 
 unsigned tb710fu_hid_touch_report(const struct tb710fu_hid_contact *contacts, unsigned count,
                                   uint8_t *report, size_t bytes)
 {
-    struct bit_writer writer;
     unsigned i;
-
     if (!report || bytes < TB710FU_HID_TOUCH_BYTES) return 0;
-    if (count > TB710FU_HID_TOUCH_MAX_CONTACTS) return 0;
-    if (count != 0u && !contacts) return 0;
+    if (count > TB710FU_HID_TOUCH_MAX_CONTACTS || (count && !contacts)) return 0;
     memset(report, 0, bytes);
     report[0] = TB710FU_HID_TOUCH_REPORT_ID;
-    writer.report = report + 1u;
-    writer.bytes = bytes - 1u;
-    writer.bit = 0u;
-    writer.overflow = 0;
-
-    for (i = 0u; i < TB710FU_HID_TOUCH_MAX_CONTACTS; ++i) {
-        const struct tb710fu_hid_contact *contact = i < count ? &contacts[i] : NULL;
+    for (i = 0u; i < count; ++i) {
+        const struct tb710fu_hid_contact *contact = &contacts[i];
+        uint8_t *slot = report + 1u + i * touch_slot_bytes;
         uint16_t x, y;
-        uint32_t flags;
-
-        if (!contact || (contact->id == 0u && !contact->active)) {
-            put_bits(&writer, 0u, 8u);
-            put_bits(&writer, 0u, 8u);
-            put_bits(&writer, 0u, 16u);
-            put_bits(&writer, 0u, 16u);
-            continue;
-        }
+        if (contact->id == 0u && !contact->active) continue;
         x = contact->x > TB710FU_HID_TOUCH_NORM_MAX ? TB710FU_HID_TOUCH_NORM_MAX : contact->x;
         y = contact->y > TB710FU_HID_TOUCH_NORM_MAX ? TB710FU_HID_TOUCH_NORM_MAX : contact->y;
-        flags = contact->active ? 0x03u : 0x02u; /* bit0=TipSwitch, bit1=TouchValid */
-        put_bits(&writer, flags, 2u);
-        put_bits(&writer, 0u, 6u);
-        put_bits(&writer, contact->id, 8u);
-        put_bits(&writer, (uint32_t)x, 16u);
-        put_bits(&writer, (uint32_t)y, 16u);
+        slot[0] = contact->active == TB710FU_TOUCH_CANCELLED ? 0u :
+                  (contact->active ? 0x03u : 0x02u); /* TipSwitch, TouchValid */
+        slot[1] = contact->id;
+        slot[2] = (uint8_t)x;
+        slot[3] = (uint8_t)(x >> 8);
+        slot[4] = (uint8_t)y;
+        slot[5] = (uint8_t)(y >> 8);
     }
-    put_bits(&writer, count, 8u);
-    if (writer.overflow || writer.bit != TB710FU_HID_TOUCH_PAYLOAD_BYTES * 8u) return 0;
+    report[TB710FU_HID_TOUCH_BYTES - 1u] = (uint8_t)count;
     return TB710FU_HID_TOUCH_BYTES;
 }
 
@@ -457,6 +425,55 @@ unsigned tb710fu_hid_pen_report(int in_range, int tip, int barrel1, int barrel2,
     report[8] = (uint8_t)tilt_x;
     report[9] = (uint8_t)tilt_y;
     return TB710FU_HID_PEN_BYTES;
+}
+
+#define PEN_TIP (1u << 0)
+#define PEN_PRIMARY (1u << 5)
+
+int tb710fu_hid_pen_deliver(struct tb710fu_pen_delivery *state, const uint8_t *report,
+                            int synthetic, tb710fu_pen_writer write_pen, void *ctx)
+{
+    if (!state || !report || !write_pen || report[0] != TB710FU_HID_PEN_REPORT_ID) return 0;
+    /* If this sample still shows the switch up, the sample itself can
+     * complete the release. Otherwise deliver the missing edge before
+     * deduplication, at the last accepted location. Never replay a press. */
+    if (state->pending_up & report[1]) {
+        uint8_t release[TB710FU_HID_PEN_BYTES];
+        memcpy(release, state->last, sizeof(release));
+        release[1] &= (uint8_t)~state->pending_up;
+        /* pending_up tracks only the three physical switches. Button 1
+         * follows the tip even when a rejected edge needs recovery. */
+        if (!(release[1] & PEN_TIP)) {
+            release[1] = (uint8_t)(release[1] & ~PEN_PRIMARY);
+            release[6] = release[7] = 0u;
+        }
+        if (!write_pen(ctx, release, 1)) goto rejected;
+        memcpy(state->last, release, sizeof(release));
+        state->pending_up = 0u;
+    }
+    if (!memcmp(state->last, report, sizeof(state->last))) return 1;
+    if (!write_pen(ctx, report, synthetic)) goto rejected;
+    memcpy(state->last, report, sizeof(state->last));
+    state->pending_up = 0u;
+    return 1;
+
+rejected:
+    state->pending_up |= (uint8_t)(state->last[1] & ~report[1] & 7u);
+    return 0;
+}
+
+int tb710fu_hid_pen_switches(struct tb710fu_pen_delivery *state, int barrel1, int barrel2,
+                             tb710fu_pen_writer write_pen, void *ctx)
+{
+    uint8_t report[TB710FU_HID_PEN_BYTES];
+    if (!state || !write_pen) return 0;
+    if (!(state->last[1] & 0x10u)) return 1;
+    /* Retain the accepted position and tilt. A zero-filled tail must not
+     * move a drag to the origin. Use the normal rejected-release recovery. */
+    memcpy(report, state->last, sizeof(report));
+    report[1] = (uint8_t)(0x10u | (barrel1 ? 2u : 0u) | (barrel2 ? 4u : 0u));
+    report[6] = report[7] = 0;
+    return tb710fu_hid_pen_deliver(state, report, 1, write_pen, ctx);
 }
 
 unsigned tb710fu_hid_keyboard_led_report(unsigned leds, uint8_t *report, size_t bytes)

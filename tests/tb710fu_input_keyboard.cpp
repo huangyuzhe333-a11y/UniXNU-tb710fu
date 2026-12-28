@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "Tb710fuKeyboard.h"
+#include "Tb710fuVirtualKeyboard.h"
 #include <cassert>
 #include <cstdio>
 
@@ -15,10 +16,10 @@ static void test_virtual_report()
     assert(decodeKbdInjectReport(feature, decoded));
     assert(decoded.op == kKbdOpSetKeyState);
 
-    Report out;
+    uint8_t out[9];
     memset(out, 0xff, sizeof(out));
-    encodeVirtual(out, decoded.mods, decoded.keys);
-    const uint8_t expected[] = {2, 0, 4, 5, 6, 7, 8, 9, 0};
+    tb710fu_vk::keyReport(decoded.mods, decoded.keys, out);
+    const uint8_t expected[] = {3, 2, 0, 4, 5, 6, 7, 8, 9};
     static_assert(sizeof(out) == sizeof(expected));
     assert(!memcmp(out, expected, sizeof(out)));
     encodeKbdClearAll(feature);
@@ -41,28 +42,39 @@ static void test_shared_endpoint()
     const Report up = {};
     const Report tap = {1, 0, 0x52};
     const Report media = {0, 0, 0, 0, 0, 0, 0, 0, 1};
-    assert(state.submit(Source::Gesture, tap, send));
+    assert(state.submit(Source::Console, tap, send));
     assert(state.submit(Source::Pogo, media, send));
-    assert(!state.submit(Source::Gesture, up, send));
-    assert(!state.submit(Source::Virtual, tap, send));
-    assert(!state.submit(Source::Virtual, up, send));
+    // Virtual key-down, Globe and releases have separate report IDs and
+    // must leave the cover's consumer byte and ownership intact.
+    uint8_t screen[9], consumer[3];
+    const Keys held = {0x52};
+    tb710fu_vk::keyReport(1, held, screen);
+    tb710fu_vk::consumerReport(0x029d, consumer);
+    assert(screen[0] == 3 && screen[3] == 0x52 && consumer[0] == 4);
+    tb710fu_vk::keyReport(0, nullptr, screen);
+    tb710fu_vk::consumerReport(0, consumer);
+    assert(screen[0] == 3 && !screen[3] && !consumer[1] && !consumer[2]);
+    assert(state.owner == Source::Pogo && !memcmp(last, media, sizeof(last)));
+    assert(!state.submit(Source::Console, up, send));
+    assert(!state.submit(Source::Console, tap, send));
+    assert(!state.submit(Source::Retry, up, send));
     assert(count == 2 && !memcmp(last, media, sizeof(last)));
     assert(state.submit(Source::Pogo, up, send));
-    assert(state.submit(Source::Virtual, tap, send));
+    assert(state.submit(Source::Console, tap, send));
     assert(!state.submit(Source::Pogo, up, send)); // detach with no physical keys
-    assert(state.owner == Source::Virtual);
+    assert(state.owner == Source::Console);
 
     deliver = false;
-    assert(!state.submit(Source::Virtual, up, send));
-    assert(state.releasePending && state.owner == Source::Virtual);
+    assert(!state.submit(Source::Console, up, send));
+    assert(state.releasePending && state.owner == Source::Console);
     deliver = true;
     assert(state.submit(Source::Retry, up, send));
     assert(!state.releasePending && state.owner == Source::None);
     assert(!memcmp(last, up, sizeof(last)));
 
-    assert(state.submit(Source::Gesture, tap, send));
+    assert(state.submit(Source::Console, tap, send));
     deliver = false;
-    assert(!state.submit(Source::Gesture, up, send));
+    assert(!state.submit(Source::Console, up, send));
     deliver = true;
     assert(state.submit(Source::Pogo, media, send));
     assert(!state.submit(Source::Retry, up, send));
@@ -72,20 +84,21 @@ static void test_shared_endpoint()
 
 static void test_queue()
 {
+    using namespace tb710fu_vk;
     Queue queue = {};
     Item item = {};
     for (unsigned cycle = 0; cycle < 3; ++cycle) {
         assert(!queue.pop(item));
-        for (unsigned i = 0; i < Queue::capacity - 2; ++i)
+        for (unsigned i = 0; i < Queue::capacity - 1; ++i)
             assert(queue.push({Action::Tap, 0, (uint8_t)i, {}}));
         assert(!queue.push({Action::SetKeys, 1, 0, {}}));
         assert(queue.push({Action::Clear, 0, 0, {}}));
         assert(!queue.push({Action::Clear, 0, 0, {}}));
-        for (unsigned i = 0; i < Queue::capacity - 2; ++i) {
+        for (unsigned i = 0; i < Queue::capacity - 1; ++i) {
             assert(queue.pop(item));
-            assert(item.action == Action::Tap && item.usage == i);
+            assert(item.type == Action::Tap && item.usage == i);
         }
-        assert(queue.pop(item) && item.action == Action::Clear && queue.empty());
+        assert(queue.pop(item) && item.type == Action::Clear && !queue.count);
     }
 }
 

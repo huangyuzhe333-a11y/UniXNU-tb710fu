@@ -97,9 +97,10 @@ struct tb710fu_pogo_key_state {
 #define TB710FU_HID_KEY_VOLUME_UP     (1u << 1)
 #define TB710FU_HID_KEY_VOLUME_DOWN   (1u << 2)
 
+#define TB710FU_TOUCH_CANCELLED (-1)
 struct tb710fu_hid_contact {
     uint8_t id;
-    int active;         /* 1 = tip down + touch valid (0x03), 0 = tip up + touch valid (0x02) */
+    int active;         /* 1 down, 0 up, -1 cancelled */
     uint16_t x;         /* normalized 0..32767 */
     uint16_t y;         /* normalized 0..32767 */
 };
@@ -147,6 +148,19 @@ unsigned tb710fu_hid_pen_report(int in_range, int tip, int barrel1, int barrel2,
                                 uint16_t x, uint16_t y, uint16_t pressure,
                                 int8_t tilt_x, int8_t tilt_y,
                                 uint8_t *report, size_t bytes);
+
+/* A rejected release must precede a later press of the same pen switch.
+ * The writer returns nonzero only for accepted HID reports. */
+struct tb710fu_pen_delivery {
+    uint8_t last[TB710FU_HID_PEN_BYTES];
+    uint8_t pending_up;
+};
+typedef int (*tb710fu_pen_writer)(void *ctx, const uint8_t *report, int synthetic);
+int tb710fu_hid_pen_deliver(struct tb710fu_pen_delivery *state, const uint8_t *report,
+                            int synthetic, tb710fu_pen_writer write_pen, void *ctx);
+/* An NT36532 switch-only update cannot enter range or move the pointer. */
+int tb710fu_hid_pen_switches(struct tb710fu_pen_delivery *state, int barrel1, int barrel2,
+                             tb710fu_pen_writer write_pen, void *ctx);
 
 /* Pack the one-byte keyboard LED output report (Num Lock, Caps Lock, Scroll
  * Lock, Compose, Kana in bits 0..4).  Returns TB710FU_HID_KEYBOARD_LED_BYTES

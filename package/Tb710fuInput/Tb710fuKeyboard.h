@@ -14,19 +14,11 @@ using Report = uint8_t[TB710FU_HID_KEYBOARD_BYTES];
 using Keys = uint8_t[opd2515_kbd::kKbdMaxKeys];
 static_assert(sizeof(Report) == 2 + sizeof(Keys) + 1, "unexpected keyboard layout");
 
-inline void encodeVirtual(Report &out, uint8_t mods, const Keys &keys)
-{
-    out[0] = mods;
-    out[1] = 0u;
-    memcpy(out + 2, keys, sizeof(keys));
-    out[sizeof(out) - 1] = 0u; // Consumer controls belong to the physical cover.
-}
+enum class Source : uint8_t { None, Pogo, Console, Retry };
 
-enum class Source : uint8_t { None, Pogo, Virtual, Gesture, Console, Retry };
-
-// One shared HID endpoint. A physical report can supersede a synthetic
-// shortcut, but its delayed key-up must not release the physical keys.
-// The caller holds the report lock across dispatch and owner publication.
+// The physical keyboard and console share only the Pogo report. The
+// independent screen endpoint never submits here. The caller holds the
+// report lock across dispatch and owner publication.
 struct SharedKeyboard {
     Source owner;
     bool releasePending;
@@ -51,43 +43,6 @@ struct SharedKeyboard {
         }
         __atomic_store_n(&releasePending, false, __ATOMIC_RELEASE);
         owner = release ? Source::None : source;
-        return true;
-    }
-};
-
-enum class Action : uint8_t { Tap, Mode, Gesture, SetKeys, Clear };
-
-struct Item {
-    Action action;
-    uint8_t mods;
-    uint8_t usage;
-    Keys keys;
-};
-
-// Protected by the queue lock, independently of the HID report lock.
-struct Queue {
-    static constexpr unsigned capacity = 64u;
-    Item items[capacity];
-    unsigned head, tail;
-
-    bool empty() const { return head == tail; }
-
-    bool push(const Item &item)
-    {
-        const unsigned next = (head + 1u) % capacity;
-        // Reserve the final slot for a release even during a burst of taps.
-        if (next == tail || ((next + 1u) % capacity == tail && item.action != Action::Clear))
-            return false;
-        items[head] = item;
-        head = next;
-        return true;
-    }
-
-    bool pop(Item &out)
-    {
-        if (empty()) return false;
-        out = items[tail];
-        tail = (tail + 1u) % capacity;
         return true;
     }
 };
