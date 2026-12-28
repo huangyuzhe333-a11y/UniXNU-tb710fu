@@ -1,8 +1,9 @@
-name: TB710FU Build Userspace Touch Suite (V21)
+name: TB710FU Build Userspace Touch Suite (V22)
 
 on:
   push:
     branches:
+      - "build-full-v22-*"
       - "build-v21-tb710fu-20261227"
   workflow_dispatch:
 
@@ -76,7 +77,7 @@ jobs:
           PY
 
           WORK=".work/touch-suite-out"
-          PKG="$WORK/tb710fu-touch-suite-V21"
+          PKG="$WORK/tb710fu-touch-suite-V22"
           rm -rf "$WORK"
           mkdir -p "$PKG/OPDTouchControl" "$PKG/OPDUnlock" "$PKG/power-mode" "$PKG/OPDPenBridge" "$PKG/sensors"
 
@@ -97,6 +98,9 @@ jobs:
           install -m 755 "$WORK/build-unlock/opd-unlock-ctl" "$PKG/OPDUnlock/opd-unlock-ctl"
           cp tools/tb710fu-touch-suite/OPDUnlock/org.unixnu.opd-unlockd.plist "$PKG/OPDUnlock/org.unixnu.opd-unlockd.plist"
           cp tools/tb710fu-touch-suite/OPDUnlock/restore_authdb.sh "$PKG/OPDUnlock/restore_authdb.sh"
+          cp tools/tb710fu-touch-suite/OPDUnlock/install.sh "$PKG/OPDUnlock/install.sh"
+          cp tools/tb710fu-touch-suite/LICENSE.OPPO "$PKG/LICENSE.OPPO"
+          chmod 755 "$PKG/OPDUnlock/install.sh"
           chmod 755 "$PKG/OPDUnlock/restore_authdb.sh"
           chmod 644 "$PKG/OPDUnlock/org.unixnu.opd-unlockd.plist"
           codesign --verify --deep --strict "$PKG/OPDUnlock/OPDUnlockPlugin.bundle"
@@ -156,17 +160,17 @@ jobs:
             ls -la "$PKG/OPDTouchControl/OPDTouchControl.app/Contents/PlugIns/OPDTouchControlWidget.appex/Contents/Resources/Metadata.appintents"
           } | tee "$WORK/release/build-info.txt"
 
-          COPYFILE_DISABLE=1 tar -C "$WORK" -czf "$WORK/release/tb710fu-touch-suite-V21-arm64.tar.gz" tb710fu-touch-suite-V21
+          COPYFILE_DISABLE=1 tar -C "$WORK" -czf "$WORK/release/tb710fu-touch-suite-V22-arm64.tar.gz" tb710fu-touch-suite-V22
           (
             cd "$WORK/release"
-            shasum -a 256 tb710fu-touch-suite-V21-arm64.tar.gz build-info.txt > SHA256SUMS.txt
+            shasum -a 256 tb710fu-touch-suite-V22-arm64.tar.gz build-info.txt > SHA256SUMS.txt
             cat SHA256SUMS.txt
-            ls -lh tb710fu-touch-suite-V21-arm64.tar.gz
+            ls -lh tb710fu-touch-suite-V22-arm64.tar.gz
           )
 
       - name: Upload built touch suite archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: tb710fu-touch-suite-V21-arm64-${{ matrix.runner }}-${{ github.run_id }}
+          name: tb710fu-touch-suite-V22-arm64-${{ matrix.runner }}-${{ github.run_id }}
           path: .work/touch-suite-out/release/
           retention-days: 14
