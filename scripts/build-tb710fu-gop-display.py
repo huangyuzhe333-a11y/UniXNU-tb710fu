@@ -273,6 +273,7 @@ extern "C" void tb710fu_dpu_ubwc_note_slot(unsigned,uint64_t);
 extern "C" bool tb710fu_dpu_ubwc_get_slot(unsigned,uint32_t *,uint32_t *,uint32_t *,uint32_t *,uint64_t *,uint64_t *,uint64_t *);
 extern "C" bool tb710fu_dpu_ubwc_get_slot_any(unsigned,uint32_t *,uint32_t *,uint32_t *,uint32_t *,uint64_t *,uint64_t *,uint64_t *);
 extern "C" void tb710fu_dpu_ubwc_try_mark_written(unsigned,uint64_t,uint32_t,uint32_t,uint32_t);
+extern "C" int tb710fu_panel_fit_inset(uint32_t x, uint32_t y);
 extern "C" uint32_t tb710fu_dpu_ubwc_static_ctrl(void);
 extern "C" void tb710fu_dpu_ubwc_note_flip(bool,uint32_t);
 struct NativeAdrenoSurfaceFenceInfo {{uint32_t global_submitted,global_retired,ring_done[2],surf_target[2],recovery_epoch,detail_state,flags;}};
@@ -1264,6 +1265,17 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
     # kVig={0x4000,0x6000} / kCtlFlush=0x15018 / mask=0x3 (v36 flipped only the left half of
     # the 3200x2000 dual-LM panel while the right half stayed on the UEFI splash).
     direct_patches = (
+        # Give the compositor a full-frame target before the panel's hotplug.
+        # Only adjust the built-in panel's rotation policy here.
+        ('        publishOneLayer();\n',
+         '#if !defined(NATIVE_LEGACY_MACOS) || !NATIVE_LEGACY_MACOS\n'
+         '        publishOneLayer();\n'
+         '#endif\n'),
+        ('        OSDictionary *layers=OSDictionary::withCapacity(1);\n',
+         '        OSDictionary *layers=OSDictionary::withCapacity(2);\n'),
+        ('        if(layers && count && layers->setObject("MaxNumLayers",count))setProperty("IOMFBNumLayers",layers);\n',
+         '        if(layers && count && layers->setObject("MaxNumLayers",count) &&\n'
+         '           layers->setObject("FullFrameRequired",count))setProperty("IOMFBNumLayers",layers);\n'),
         ('    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;\n',
          '    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;\n'
          '    struct TbDirectPipe { uint32_t addrOff; uint32_t strideOff; uint32_t delta; uint32_t flushBit; };\n'
@@ -1570,7 +1582,16 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         # registers its buffer-release callback at display+0x2098 (eliminating relbuf=0 stalls).
         ('                if(valid)native_legacy_hotplug_notify(this,1);\n',
          '                if(valid && legacyRelbufInfoEnabled())setProperty("SupportRelbufInfoCb",1ULL,32);\n'
-         '                if(valid){unsigned norot=1;PE_parse_boot_argn("tb710fu-fb-norot",&norot,sizeof(norot));if(norot)setProperty("IOMFBSupportsRotation",kOSBooleanFalse);}\n'
+         '                if(valid) {\n'
+         '                    publishOneLayer();\n'
+         '                    unsigned norot=1;\n'
+         '                    PE_parse_boot_argn("tb710fu-fb-norot",&norot,sizeof(norot));\n'
+         '                    if(norot) {\n'
+         '                        setProperty("IOMFBSupportsRotation",kOSBooleanFalse);\n'
+         '                        setProperty("SupportsRotation",kOSBooleanFalse);\n'
+         '                        setProperty("IOMFBDisableFlip",kOSBooleanTrue);\n'
+         '                    }\n'
+         '                }\n'
          '                if(valid)native_legacy_hotplug_notify(this,1);\n'),
     )
     for before, after in direct_patches:
@@ -2199,9 +2220,11 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        if(optN[0] || optN[1] || optN[2])return;\n'
          '        uint32_t drectN[4]={0,0,width,height};\n'
          '        memcpy(drectN,reinterpret_cast<const unsigned char *>(next)+kRequestRect1,sizeof(drectN));\n'
-         '        if(drectN[0]!=0 || drectN[1]!=0 || drectN[2]!=width || drectN[3]!=height)return;\n'
          '        uint32_t srect[4]={0,0,width,height};\n'
          '        memcpy(srect,reinterpret_cast<const unsigned char *>(next)+kRequestRect0,sizeof(srect));\n'
+         '        if((drectN[0] || drectN[1] || drectN[2]!=width || drectN[3]!=height) &&\n'
+         '           !(tb710fu_gop_desktop_inset(width,height,srect,drectN,optN) &&\n'
+         '             tb710fu_panel_fit_inset(drectN[0],drectN[1])))return;\n'
          '        const uint32_t srcEndW=srect[0]+srect[2],srcEndH=srect[1]+srect[3];\n'
          '        const bool isScaled=(srect[0]!=0 || srect[1]!=0 || srect[2]!=width || srect[3]!=height);\n'
          '        if(isScaled && tbVigSavedCount!=4u)return;\n'
@@ -2713,7 +2736,9 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        memcpy(optW,reinterpret_cast<const unsigned char *>(request)+kRequestOptions,sizeof(optW));\n'
          '        const uint32_t rotFlags=(optW[0] && !optW[1] && !optW[2])?optW[0]:((!optW[0] && optW[1] && !optW[2])?optW[1]:0u);\n'
          '        const uint32_t srcEndW=srect[0]+srect[2],srcEndH=srect[1]+srect[3];\n'
-         '        const bool isSubDest=(drect[0]!=0 || drect[1]!=0 || drect[2]!=width || drect[3]!=height);\n'
+         '        const bool isSubDest=(drect[0] || drect[1] || drect[2]!=width || drect[3]!=height) &&\n'
+         '            !(tb710fu_gop_desktop_inset(width,height,srect,drect,optW) &&\n'
+         '              tb710fu_panel_fit_inset(drect[0],drect[1]));\n'
          '        const bool isScaled=(srect[0]!=0 || srect[1]!=0 || srect[2]!=width || srect[3]!=height);\n'
          '        uint64_t sourceStride=native_legacy_surface_stride(surface);\n'
          '        uint64_t sourceBaseOffset=native_legacy_surface_base_offset(surface);\n'

@@ -626,9 +626,45 @@ int ubwcCtrlSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
     return 0;
 }
 
+int gPanelFit = 1;
+uint32_t gInsetRequests, gInsetX, gInsetY;
+
+int panelFitSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    int val = __atomic_load_n(&gPanelFit, __ATOMIC_RELAXED);
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val != 0 && val != 1) return EINVAL;
+    __atomic_store_n(&gPanelFit, val, __ATOMIC_RELAXED);
+    return 0;
+}
+
+int panelDeliverySysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    // No surface identifiers, addresses or samples. The counters are independent:
+    // compare two snapshots within the same boot and ignore a wrapped counter.
+    char out[128];
+    const int size = snprintf(out, sizeof(out),
+        "fit=%d inset_requests=%u inset_x=%u inset_y=%u",
+        __atomic_load_n(&gPanelFit, __ATOMIC_RELAXED), __atomic_load_n(&gInsetRequests, __ATOMIC_RELAXED),
+        __atomic_load_n(&gInsetX, __ATOMIC_RELAXED), __atomic_load_n(&gInsetY, __ATOMIC_RELAXED));
+    if (size < 0 || size_t(size) >= sizeof(out)) return EOVERFLOW;
+    return SYSCTL_OUT(req, out, size_t(size) + 1);
+}
+
 /* Static linker-set registration avoids runtime sysctl_register_oid() writes
  * into the write-protected sysctl__hw_children node on XNU 26C5035r (which
  * panicked in pl322b with ESR 0x9600004f on far=sysctl__hw_children). */
+SYSCTL_PROC(_hw, OID_AUTO, tb710fu_panel_fit,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, panelFitSysctl, "I",
+    "TB710FU internal desktop inset (0=honor inset, 1=use whole panel)");
+
+SYSCTL_PROC(_hw, OID_AUTO, tb710fu_panel_status,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    nullptr, 0, panelDeliverySysctl, "A",
+    "TB710FU full-frame fit eligibility and last inset");
+
 SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu_ubwc_scanout,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     nullptr, 0, ubwcModeSysctl, "I",
@@ -1212,6 +1248,15 @@ extern "C" bool tb710fu_dpu_ubwc_get_slot_any(unsigned slot, uint32_t *compIova,
 {
     return tb710fu_dpu_ubwc_get_slot_impl(slot, false, compIova, pixelOffset, pixelPitch, flagPitch,
                                           compFirstPa, compMidPa, compLastPa);
+}
+
+// Eligibility checks include staging retries. Count them separately from flips.
+extern "C" int tb710fu_panel_fit_inset(uint32_t x, uint32_t y)
+{
+    __atomic_store_n(&gInsetX, x, __ATOMIC_RELAXED);
+    __atomic_store_n(&gInsetY, y, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&gInsetRequests, 1u, __ATOMIC_RELAXED);
+    return __atomic_load_n(&gPanelFit, __ATOMIC_RELAXED);
 }
 
 extern "C" uint32_t tb710fu_dpu_ubwc_static_ctrl(void)
