@@ -172,6 +172,13 @@ HOST_C_CPP_TESTS: list[tuple[str, str, list[str], list[str], list[str]]] = [
         ["-std=c11", "-Wall", "-Wextra", "-Werror", "-DTB710FU_ADDON_HOST_TEST"],
     ),
     (
+        "tb710fu_pen_prompts",
+        "c",
+        ["tests/tb710fu_pen_prompts.c", "package/Tb710fuInput/Tb710fuHid.c"],
+        ["tools/tb710fu-field", "package/Tb710fuInput"],
+        ["-std=c11", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
         "tb710fu_battmgr",
         "c",
         [
