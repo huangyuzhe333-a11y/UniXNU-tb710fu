@@ -41,6 +41,7 @@ extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
 #include <pexpert/pexpert.h>
 #include <ptrauth.h>
 #include "GopDisplayTraits.h"
+#include "GopPanelPower.h"
 #include "Tb710fuInput/Tb710fuInput.h"
 extern "C" {
 #include "Tb710fuInput/Tb710fuBacklightCore.h"
@@ -544,6 +545,7 @@ extern volatile uint64_t native_legacy_c2_stats[8];
 extern volatile uint32_t native_legacy_scan_return[3];
 extern volatile uint32_t native_legacy_frame_lag[8];
 extern volatile uint64_t native_legacy_pipe_stats[8];
+extern volatile uint32_t native_legacy_transform[9];
 extern volatile uint64_t native_legacy_fwait_stats[12];
 extern volatile uint64_t native_legacy_e1_stats[8];
 extern uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count);
@@ -643,9 +645,20 @@ int panelDeliverySysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req
 {
     // No surface identifiers, addresses or samples. The counters are independent:
     // compare two snapshots within the same boot and ignore a wrapped counter.
-    char out[128];
+    char out[544];
     const int size = snprintf(out, sizeof(out),
+        "mode=%d direct=%u ubwc=%llu linear=%llu rotated=%u partial=%u scaled=%u "
+        "cpu8=%u cpu16=%u gpu8=%u gpu16=%u handoffs=%u flags=%u sw=%u sh=%u dw=%u dh=%u "
+        "format_refused=%u mapfail=%u retired=%u missed8=%u "
         "fit=%d inset_requests=%u inset_x=%u inset_y=%u",
+        __atomic_load_n(&gUbwcMode, __ATOMIC_RELAXED), native_legacy_formats[5],
+        (unsigned long long)__atomic_load_n(&gUbwcStats[5], __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&gUbwcStats[6], __ATOMIC_RELAXED),
+        native_legacy_transform[0], native_legacy_transform[1], native_legacy_transform[2],
+        native_legacy_formats[8], native_legacy_formats[9], native_legacy_formats[6], native_legacy_formats[7],
+        native_legacy_transform[3], native_legacy_transform[4], native_legacy_transform[5],
+        native_legacy_transform[6], native_legacy_transform[7], native_legacy_transform[8],
+        native_legacy_formats[3], native_legacy_direct[2], native_legacy_swapstat[11], native_legacy_direct[13],
         __atomic_load_n(&gPanelFit, __ATOMIC_RELAXED), __atomic_load_n(&gInsetRequests, __ATOMIC_RELAXED),
         __atomic_load_n(&gInsetX, __ATOMIC_RELAXED), __atomic_load_n(&gInsetY, __ATOMIC_RELAXED));
     if (size < 0 || size_t(size) >= sizeof(out)) return EOVERFLOW;
@@ -663,7 +676,7 @@ SYSCTL_PROC(_hw, OID_AUTO, tb710fu_panel_fit,
 SYSCTL_PROC(_hw, OID_AUTO, tb710fu_panel_status,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     nullptr, 0, panelDeliverySysctl, "A",
-    "TB710FU full-frame fit eligibility and last inset");
+    "TB710FU panel delivery, transform counters and last inset");
 
 SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu_ubwc_scanout,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
@@ -2312,22 +2325,41 @@ static unsigned dsiSendShortDcsPair(uint8_t cmd)
     return ok ? 1u : 5u;
 }
 
-static volatile uint32_t gSleepPanelOff = 0u;
+// Boot, control requests and both power callbacks share one DSI DMA buffer,
+// one pair of host register sets and the vblank interrupt mask.
+static Tb710fuPanelPower gPanelPower = {};
+
+static IOLock *tb710fuPanelLock()
+{
+    static IOLock *shared;
+    IOLock *lock = __atomic_load_n(&shared, __ATOMIC_ACQUIRE);
+    if (lock) return lock;
+    IOLock *created = IOLockAlloc();
+    if (!created) return nullptr;
+    if (__atomic_compare_exchange_n(&shared, &lock, created, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return created;
+    IOLockFree(created);
+    return lock;
+}
 
 extern "C" void tb710fu_gop_sleep_suspend(void)
 {
-    if (__atomic_exchange_n(&gSleepPanelOff, 1u, __ATOMIC_ACQ_REL) != 0u) return;
-    tb710fu_vblank_switch_quiet(true);
-    const unsigned rc = dsiSendShortDcsPair(0x28u);
-    printf("TB710FU GopDisplay: sleep dcs28 rc=%u\n", rc);
+    IOLock *lock = tb710fuPanelLock();
+    if (!lock) return;
+    IOLockLock(lock);
+    const unsigned rc = gPanelPower.suspend(dsiSendShortDcsPair, tb710fu_vblank_switch_quiet);
+    IOLockUnlock(lock);
+    if (rc) printf("TB710FU GopDisplay: sleep dcs28 rc=%u\n", rc);
 }
 
 extern "C" void tb710fu_gop_sleep_resume(void)
 {
-    if (__atomic_exchange_n(&gSleepPanelOff, 0u, __ATOMIC_ACQ_REL) == 0u) return;
-    const unsigned rc = dsiSendShortDcsPair(0x29u);
-    tb710fu_vblank_switch_quiet(false);
-    printf("TB710FU GopDisplay: resume dcs29 rc=%u\n", rc);
+    IOLock *lock = tb710fuPanelLock();
+    if (!lock) return;
+    IOLockLock(lock);
+    const unsigned rc = gPanelPower.resume(dsiSendShortDcsPair, tb710fu_vblank_switch_quiet);
+    IOLockUnlock(lock);
+    if (rc) printf("TB710FU GopDisplay: resume dcs29 rc=%u\n", rc);
 }
 
 /* Lenovo TB710FU NT36532 HFP-DFPS (verified in stock msm_drm.ko
@@ -2465,11 +2497,10 @@ static int tb710fu_panel_switch_hz_impl(unsigned targetHz, bool allowFallback)
 
 extern "C" int tb710fu_panel_switch_hz(unsigned targetHz)
 {
-    /* Both DSI hosts and the command buffer are shared by boot and CDC. */
-    static bool switching;
-    if (__atomic_test_and_set(&switching, __ATOMIC_ACQUIRE)) return -6;
-    const int rc = tb710fu_panel_switch_hz_impl(targetHz, true);
-    __atomic_clear(&switching, __ATOMIC_RELEASE);
+    IOLock *lock = tb710fuPanelLock();
+    if (!lock || !IOLockTryLock(lock)) return -6;
+    const int rc = gPanelPower.canSwitch() ? tb710fu_panel_switch_hz_impl(targetHz, true) : -6;
+    IOLockUnlock(lock);
     return rc;
 }
 

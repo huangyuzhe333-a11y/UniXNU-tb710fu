@@ -145,7 +145,14 @@ def check_generated_display():
         copy = present[pos:].split('finishTransfer(', 1)[0]
         if copy.count(flip) != 1 or 'return;' not in copy.split(flip, 1)[0]:
             raise SystemExit('scanout must follow successful copy before retirement: ' + op)
-    return len(required) + 13
+    for kind, op in enumerate(('rotated', 'dstrect', 'scaled')):
+        start = present.index('if(!native_legacy_copy_' + op + '_scanout(')
+        copy = present[start:].split('finishTransfer(', 1)[0]
+        hook = f'tbCountTransform({kind}u,handoff,rotFlags,srect,drect);'
+        if (copy.count(hook) != 1 or 'dsb sy' not in copy.split(flip, 1)[0] or
+                copy.index(hook) < copy.index(flip)):
+            raise SystemExit('transform must be counted after the completed copy and flip: ' + op)
+    return len(required) + 16
 
 
 def main():
