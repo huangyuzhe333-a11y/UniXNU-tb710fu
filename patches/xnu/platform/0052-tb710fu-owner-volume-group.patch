@@ -2,7 +2,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 7c95c55..7259918 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -9812,6 +9812,8 @@ native_gpu_addon_release(void)
+@@ -9716,6 +9716,8 @@ native_gpu_addon_release(void)
  static int
  native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
  {
@@ -11,7 +11,7 @@ index 7c95c55..7259918 100644
  	uint64_t base = 0, size = 0;
  	dev_t device = NODEV;
  	int error = EINVAL;
-@@ -9834,6 +9836,7 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
+@@ -9738,6 +9740,7 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
  	native_owner_data_seed_size = size;
  	native_owner_data_stage = 1;
  	strlcpy(native_owner_data_device_path, device_path, sizeof(native_owner_data_device_path));
@@ -19,7 +19,7 @@ index 7c95c55..7259918 100644
  	uint8_t payload[0x150] = {0};
  	user64_addr_t spec = scratch + 0x160;
  	uint16_t mode = 1;
-@@ -9871,6 +9874,8 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
+@@ -9775,6 +9778,8 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
  		/* The root is the read-only system volume and its Data volume is mounted (kern_newsysctl.c). */
  		extern volatile int native_owner_rosv_state;
  		native_owner_rosv_state = 2;
@@ -47,7 +47,7 @@ diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
 index ad23b8a..883a891 100644
 --- a/bsd/vfs/vfs_attrlist.c
 +++ b/bsd/vfs/vfs_attrlist.c
-@@ -253,6 +253,9 @@ native_root_union_covered(mount_t mp)
+@@ -239,6 +239,9 @@ native_root_union_covered(mount_t mp)
  
  #if XNU_TARGET_OS_OSX
  extern mount_t native_union_identity(mount_t mp);
@@ -57,7 +57,7 @@ index ad23b8a..883a891 100644
  
  /*
   * The union that stands in for the volume of the object being packed (native_union_identity), or NULL: from the mount the file
-@@ -1153,6 +1156,9 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+@@ -1134,6 +1137,9 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
  			VFS_DEBUG(ctx, vp, "ATTRLIST - ERROR: MAC framework returned %d", error);
  			goto out;
  		}
@@ -67,7 +67,7 @@ index ad23b8a..883a891 100644
  #endif
  		/*
  		 * Did we ask for something the filesystem doesn't support?
-@@ -1663,6 +1669,15 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
+@@ -1644,6 +1650,15 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
  		vs.f_capabilities.capabilities[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_USERACCESS;
  		vs.f_capabilities.valid[VOL_CAPABILITIES_INTERFACES] |= VOL_CAP_INT_USERACCESS;
  
@@ -83,7 +83,7 @@ index ad23b8a..883a891 100644
  		ATTR_PACK(&ab, vs.f_capabilities);
  		ab.actual.volattr |= ATTR_VOL_CAPABILITIES;
  	}
-@@ -1809,6 +1824,7 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
+@@ -1787,6 +1802,7 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
  #if XNU_TARGET_OS_OSX
  	/* A file of the root volume under the union is on the union, in every form of the device id and fsid (also the "real" ones). */
  	const mount_t union_top = native_union_pack_top(mp, vp);
@@ -91,7 +91,7 @@ index ad23b8a..883a891 100644
  #endif
  	if (alp->commonattr & ATTR_CMN_DEVID) {
  #if XNU_TARGET_OS_OSX
-@@ -1899,19 +1915,15 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
+@@ -1865,19 +1881,15 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
  		 * source ID as well, and if it gives us one, we use
  		 * it instead.
  		 */
@@ -117,7 +117,7 @@ index ad23b8a..883a891 100644
  			f.fid_generation = 0;
  			ATTR_PACK8((*abp), f);
  		}
-@@ -1924,30 +1936,30 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
+@@ -1890,30 +1902,30 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
  		 * source ID as well, and if it gives us one, we use
  		 * it instead.
  		 */
@@ -160,7 +160,7 @@ index ad23b8a..883a891 100644
  			f.fid_generation = 0;
  			ATTR_PACK8((*abp), f);
  		}
-@@ -2183,11 +2195,19 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
+@@ -2149,11 +2161,19 @@ attr_pack_common(vfs_context_t ctx, mount_t mp, vnode_t vp, struct attrlist *alp
  		}
  	}
  	if (alp->commonattr & ATTR_CMN_FILEID) {
@@ -182,7 +182,7 @@ index ad23b8a..883a891 100644
  		abp->actual.commonattr |= ATTR_CMN_PARENTID;
  	}
  
-@@ -2553,6 +2573,10 @@ attr_pack_common_extended(mount_t mp, struct vnode *vp, struct attrlist *alp,
+@@ -2519,6 +2539,10 @@ attr_pack_common_extended(mount_t mp, struct vnode *vp, struct attrlist *alp,
  		} else {
  			linkid = vap->va_fileid;
  		}
@@ -372,7 +372,7 @@ index 56d16c4..35094e1 100644
  	return 0;
  }
  
-@@ -13589,3 +13630,259 @@ native_union_visflags(mount_t mp)
+@@ -13663,3 +13704,259 @@ native_union_visflags(mount_t mp)
  	}
  	return flags;
  }
@@ -654,8 +654,8 @@ index 12af1a5..e896e5e 100644
  	sfs->f_files = vsfs->f_files;
  	sfs->f_ffree = vsfs->f_ffree;
  	sfs->f_fsid = vsfs->f_fsid;
-@@ -4313,11 +4317,68 @@ vnode_getfromid(int volfs_id, uint64_t objid, vfs_context_t ctx, int realfsid, v
- #endif
+@@ -4303,11 +4307,68 @@ vnode_getfromid(int volfs_id, uint64_t objid, vfs_context_t ctx, int realfsid, v
+ 	int error = 0;
  	vnode_t vp = NULLVP;
  	struct mount *mp = NULL;
 +#if XNU_TARGET_OS_OSX
@@ -723,7 +723,7 @@ index 12af1a5..e896e5e 100644
  
  #if CONFIG_UNION_MOUNTS
  unionget:
-@@ -4347,7 +4408,11 @@ unionget:
+@@ -4337,7 +4398,11 @@ unionget:
  	}
  
  #if CONFIG_UNION_MOUNTS
@@ -735,7 +735,7 @@ index 12af1a5..e896e5e 100644
  		/*
  		 * If the fileid isn't found and we're in a union
  		 * mount volume, then see if the fileid is in the
-@@ -11339,12 +11404,38 @@ unionread:
+@@ -11308,12 +11373,38 @@ unionread:
  	}
  #endif /* CONFIG_UNION_MOUNTS */
  
@@ -776,7 +776,7 @@ index 12af1a5..e896e5e 100644
  out:
  	vn_offset_unlock(fp->fp_glob);
  	file_drop(fd);
-@@ -14730,6 +14821,13 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14699,6 +14790,13 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  {
  	int             error;
  	int             my_size, copy_size;
@@ -790,7 +790,7 @@ index 12af1a5..e896e5e 100644
  
  	if (is_64_bit) {
  		struct user64_statfs sfs;
-@@ -14740,9 +14838,9 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14709,9 +14807,9 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
  		sfs.f_bsize = (user64_long_t)sfsp->f_bsize;
  		sfs.f_iosize = (user64_long_t)sfsp->f_iosize;
@@ -803,7 +803,7 @@ index 12af1a5..e896e5e 100644
  		sfs.f_files = (user64_long_t)sfsp->f_files;
  		sfs.f_ffree = (user64_long_t)sfsp->f_ffree;
  		sfs.f_fsid = sfsp->f_fsid;
-@@ -14770,7 +14868,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14739,7 +14837,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		 * have to fudge the numbers here in that case.   We inflate the blocksize in order
  		 * to reflect the filesystem size as best we can.
  		 */
@@ -812,7 +812,7 @@ index 12af1a5..e896e5e 100644
  		    /* Hack for 4061702 . I think the real fix is for Carbon to
  		     * look for some volume capability and not depend on hidden
  		     * semantics agreed between a FS and carbon.
-@@ -14780,9 +14878,9 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14749,9 +14847,9 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  		     * disk as they look huge. This change should not affect
  		     * XSAN as they should not setting these to -1..
  		     */
@@ -825,7 +825,7 @@ index 12af1a5..e896e5e 100644
  			int             shift;
  
  			/*
-@@ -14795,7 +14893,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14764,7 +14862,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  			 * being smaller than f_bsize.
  			 */
  			for (shift = 0; shift < 32; shift++) {
@@ -834,7 +834,7 @@ index 12af1a5..e896e5e 100644
  					break;
  				}
  				if ((sfsp->f_bsize << (shift + 1)) > INT_MAX) {
-@@ -14803,9 +14901,9 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14772,9 +14870,9 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  				}
  			}
  #define __SHIFT_OR_CLIP(x, s)   ((((x) >> (s)) > INT_MAX) ? INT_MAX : ((x) >> (s)))
@@ -847,7 +847,7 @@ index 12af1a5..e896e5e 100644
  #undef __SHIFT_OR_CLIP
  			sfs.f_bsize = (user32_long_t)(sfsp->f_bsize << shift);
  			sfs.f_iosize = (int)lmax(sfsp->f_iosize, sfsp->f_bsize);
-@@ -14813,9 +14911,9 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
+@@ -14782,9 +14880,9 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
  			/* filesystem is small enough to be reported honestly */
  			sfs.f_bsize = (user32_long_t)sfsp->f_bsize;
  			sfs.f_iosize = (user32_long_t)sfsp->f_iosize;
@@ -864,7 +864,7 @@ diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
 index bc1bb88..042604e 100644
 --- a/bsd/vfs/vfs_vnops.c
 +++ b/bsd/vfs/vfs_vnops.c
-@@ -1593,12 +1593,18 @@ vn_stat_noauth(struct vnode *vp, void *sbptr, kauth_filesec_t *xsec, int isstat6
+@@ -1588,12 +1588,18 @@ vn_stat_noauth(struct vnode *vp, void *sbptr, kauth_filesec_t *xsec, int isstat6
  	/*
  	 * Copy from vattr table
  	 */
@@ -889,7 +889,7 @@ diff --git a/iokit/Kernel/IORegistryEntry.cpp b/iokit/Kernel/IORegistryEntry.cpp
 index 1d6b3aa..6e69ac9 100644
 --- a/iokit/Kernel/IORegistryEntry.cpp
 +++ b/iokit/Kernel/IORegistryEntry.cpp
-@@ -2478,11 +2478,21 @@ IORegistryIterator::free( void )
+@@ -2536,11 +2536,21 @@ IORegistryIterator::free( void )
  }
  
  
@@ -911,7 +911,7 @@ index 1d6b3aa..6e69ac9 100644
  
  	RLOCK;
  
-@@ -2493,7 +2503,14 @@ IORegistryIterator::getNextObjectFlat( void )
+@@ -2551,7 +2561,14 @@ IORegistryIterator::getNextObjectFlat( void )
  		    && (links = ((options & kIORegistryIterateParents) ?
  		    where->current->getParentSetReference( plane ) :
  		    where->current->getChildSetReference( plane )))) {
@@ -927,7 +927,7 @@ index 1d6b3aa..6e69ac9 100644
  		}
  	} else
  	// next sibling - release current
-@@ -2501,6 +2518,31 @@ IORegistryIterator::getNextObjectFlat( void )
+@@ -2559,6 +2576,31 @@ IORegistryIterator::getNextObjectFlat( void )
  		where->current->release();
  	}
  
@@ -959,7 +959,7 @@ index 1d6b3aa..6e69ac9 100644
  	if (where->iter) {
  		next = (IORegistryEntry *) where->iter->getNextObject();
  
-@@ -2528,6 +2570,11 @@ IORegistryIterator::getNextObjectRecursive( void )
+@@ -2586,6 +2628,11 @@ IORegistryIterator::getNextObjectRecursive( void )
  	} while ((NULL == next) && exitEntry());
  
  	if (next) {
