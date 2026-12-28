@@ -13,6 +13,22 @@ DRIVER = ROOT / "package/Tb710fuInput"
 
 
 class PenPairing(unittest.TestCase):
+    def test_manual_pairing_excludes_the_optional_battery_client(self):
+        source = (APP / "LenovoPenPairing.swift").read_text(encoding="utf-8")
+        battery = (APP / "TBPenBattery.swift").read_text(encoding="utf-8")
+        build = (APP / "build_and_install.sh").read_text(encoding="utf-8")
+        for path in ("LenovoPenPairing.swift", "LenovoPenRefresh.swift", "TBPenBattery.swift"):
+            self.assertEqual(build.count(f'"$SCRIPT_DIR/{path}"'), 1)
+        self.assertIn("TBPenBattery.shared.setPairingActive(active)", source)
+        search = source.split("func search()", 1)[1].split("private func endPairingMode()", 1)[0]
+        self.assertLess(search.index("active = true"), search.index("CBCentralManager(delegate:"))
+        cancel = source.split("func cancel(", 1)[1].split("private func explainBluetoothAccess", 1)[0]
+        self.assertLess(cancel.index("manager = nil"), cancel.index("active = false"))
+        gate = battery.split("private func reconcileSession()", 1)[1].split("reader.start(self)", 1)[0]
+        self.assertIn("guard requested, !pairingActive else {", gate)
+        self.assertLess(gate.index("session?.stop()"), gate.index("let reader = TBPenSession()"))
+        self.assertIn("guard session == nil else { return }", gate)
+
     def test_denial_precedes_scanning_and_links_to_privacy(self):
         source = (APP / "LenovoPenPairing.swift").read_text(encoding="utf-8")
         build = (APP / "build_and_install.sh").read_text(encoding="utf-8")

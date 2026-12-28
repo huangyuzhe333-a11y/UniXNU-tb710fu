@@ -12,6 +12,11 @@ SENS = ROOT / "package/Tb710fuSensors"
 ADSP = ROOT / "package/Tb710fuAdsp"
 
 HEAD = r"""
+// The bridge includes Darwin sysctl types. Some host runners request only
+// POSIX names for unrelated fixtures in the same compiler environment.
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -41,12 +46,13 @@ static int tb710fu_power_link_send(Tb710fuPowerLink *, const uint8_t *packet, ui
 """
 
 SYSCTL = r"""
-static int sysctlbyname(const char *name, char *buf, size_t *n, void *, int) {
+static bool readVector(const char *name, char *buf, size_t n) {
+    assert(!strcmp(name, "kern.tb710fu_gravity") || !strcmp(name, "kern.tb710fu_accel"));
     int32_t v[3];
     int rc = strstr(name, "gravity") ? tb710fu_gravity_get_mms2(v) : tb710fu_accel_get_mms2(v);
-    if (rc) snprintf(buf, *n, "unavailable");
-    else snprintf(buf, *n, "%d,%d,%d", v[0], v[1], v[2]);
-    return 0;
+    if (rc) snprintf(buf, n, "unavailable");
+    else snprintf(buf, n, "%d,%d,%d", v[0], v[1], v[2]);
+    return true;
 }
 """
 
@@ -89,6 +95,7 @@ static void report(SscSuid id, uint32_t x, uint32_t y, uint32_t node = 2, uint32
     if (!defer) serviceSensorQrtr();
 }
 int main() {
+    auto tbReadQuarterTurn = [] { return tbReadQuarterTurnWith(readVector); };
     auto &q = gSens.qrtr;
     static QrtrPkt ring[kQrtrRingSlots];
     static Tb710fuPowerLink link;
