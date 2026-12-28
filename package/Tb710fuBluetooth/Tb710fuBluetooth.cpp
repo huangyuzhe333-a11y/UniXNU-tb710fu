@@ -1199,13 +1199,14 @@ void btWorker(void *, wait_result_t)
     auto processUartRx = [&](bool deliverToTty) -> bool {
         if (deliverToTty) {
             gVscShim.drainRx(deliverShimRx);
-            if (gVscShim.rxSpace() < sizeof(buf)) return false;
+            if (gVscShim.rxSpace() < sizeof(buf) + sizeof(gVscShim.deferredRx)) return false;
         }
         uint32_t rxLen = 0;
         const int rrc = tb_bt_geni_read(&gGeni, buf, sizeof(buf), &rxLen);
         if (!rxLen) return false;
         uint8_t filtered[256];
         size_t filtLen = 0;
+        bool flushedMidChunk = false;
         for (uint32_t i = 0; i < rxLen; ++i) {
             const uint8_t b = buf[i];
             if (gVscShim.rxFramer.pos == 0) {
@@ -1225,10 +1226,18 @@ void btWorker(void *, wait_result_t)
                 }
             }
             const uint8_t value = gVscShim.filterRxByte(gVscShim.rxFramer, b, deliverToTty);
-            if (deliverToTty) filtered[filtLen++] = value;
+            if (deliverToTty) {
+                filtered[filtLen++] = value;
+                if (gVscShim.deferredRxLen && gVscShim.rxFramer.pos == 0) {
+                    (void)gVscShim.enqueueRx(filtered, filtLen);
+                    filtLen = 0;
+                    (void)gVscShim.flushDeferredRx();
+                    flushedMidChunk = true;
+                }
+            }
         }
-        if (deliverToTty && filtLen) {
-            if (rxLogCount < 16u) {
+        if (deliverToTty && (filtLen || flushedMidChunk)) {
+            if (filtLen && rxLogCount < 16u) {
                 ++rxLogCount;
                 btprintf("h4 rx #%u len=%u rrc=%d b=%02x %02x %02x %02x %02x %02x %02x\n",
                          rxLogCount, (unsigned)filtLen, rrc,
@@ -1238,7 +1247,8 @@ void btWorker(void *, wait_result_t)
                          filtLen > 6 ? filtered[6] : 0u);
             }
             // A short TTY receive leaves the suffix queued, in wire order.
-            (void)gVscShim.enqueueRx(filtered, filtLen);
+            if (filtLen) (void)gVscShim.enqueueRx(filtered, filtLen);
+            (void)gVscShim.flushDeferredRx();
             gVscShim.drainRx(deliverShimRx);
         }
         return true;
@@ -1314,6 +1324,7 @@ void btWorker(void *, wait_result_t)
                 break;
             }
             if (processUartRx(true)) busy = true;
+            if (gVscShim.flushDeferredRx()) busy = true;
             if (gVscShim.tickPhyTimeouts(nowNs())) busy = true;
             gVscShim.drainRx(deliverShimRx);
         }
