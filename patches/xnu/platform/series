@@ -41,3 +41,4 @@
 0051-tb710fu-release-fastpath-trims.patch
 0047-tb710fu-locationd-state-deadlock.patch
 0048-tb710fu-dt-property-miss-fallback.patch
+0052-tb710fu-owner-volume-group.patch
