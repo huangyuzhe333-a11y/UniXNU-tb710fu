@@ -14,7 +14,42 @@ static uint32_t take(uint8_t *out, uint32_t n) {
     return n;
 }
 
+static void reopenMidFrame() {
+    Tb710fuBtVscShim s = {};
+    using Bytes = std::vector<uint8_t>;
+    const Bytes next{4, 14, 4, 1, 5, 0x20, 0};
+    // Include all three IBS control bytes and an event-shaped payload.
+    const Bytes body{0xfe, 0xfd, 0xfc, 4, 14, 4, 1, 5, 0x20, 0};
+    const auto len = uint8_t(body.size());
+    for (Bytes old : {Bytes{4, 0xff, len}, Bytes{2, 1, 0, len, 0},
+                      Bytes{3, 1, 0, len}, Bytes{5, 1, 0, len, 0xc0}, next}) {
+        if (old != next) old.insert(old.end(), body.begin(), body.end());
+        for (size_t cut = 1; cut < old.size(); ++cut) {
+            s.reset();
+            for (size_t i = 0; i < cut; ++i) (void)s.filterRxByte(s.rxFramer, old[i], true);
+            assert(s.rxFramer.pos && s.enqueueRx(old.data(), cut));
+            s.changeTtySession();
+            assert(!s.rxLen && !s.evCapLen && !s.hasRandomAddress);
+            for (size_t i = cut; i < old.size(); ++i) {
+                if (i == cut + 1) s.changeTtySession(); // rapid second reopen
+                assert(s.discardPreviousByte(old[i]));
+            }
+            assert(!s.rxFramer.pos && !s.hasRandomAddress);
+            for (auto b : next) {
+                assert(!s.discardPreviousByte(b));
+                assert(s.filterRxByte(s.rxFramer, b, true) == b);
+            }
+            assert(!s.rxFramer.pos && s.hasRandomAddress);
+        }
+    }
+}
+
 int main() {
+    reopenMidFrame();
+    assert(Tb710fuBtVscShim::commandWritten(4, 4));
+    assert(!Tb710fuBtVscShim::commandWritten(0, 4));
+    assert(!Tb710fuBtVscShim::commandWritten(-1, 4));
+    assert(!Tb710fuBtVscShim::commandWritten(3, 4));
     Tb710fuBtVscShim shim = {};
     shim.reset();
     auto complete = [&](uint16_t op, uint8_t status) {
