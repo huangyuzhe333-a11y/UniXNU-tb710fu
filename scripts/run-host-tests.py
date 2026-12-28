@@ -38,6 +38,20 @@ HOST_C_CPP_TESTS: list[tuple[str, str, list[str], list[str], list[str]]] = [
         ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
     ),
     (
+        "tb710fu_vt_rtvc",
+        "c++",
+        ["tests/tb710fu_vt_rtvc.cpp"],
+        ["package/Tb710fuIris/qcom-iris/kernel"],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
+        "tb710fu_vt_annexb",
+        "c++",
+        ["tests/tb710fu_vt_annexb.cpp"],
+        ["package/Tb710fuIris/qcom-iris/kernel"],
+        ["-std=c++17", "-Wall", "-Wextra", "-Werror"],
+    ),
+    (
         "tb710fu_power_policy",
         "c++",
         ["tests/tb710fu-power-policy.cpp"],
