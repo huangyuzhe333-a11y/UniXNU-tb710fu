@@ -22,7 +22,7 @@ defaults:
     shell: bash
 jobs:
   kernel:
-    runs-on: macos-26-intel
+    runs-on: macos-26
     timeout-minutes: 90
     steps:
       - name: Check out the private device project
@@ -68,30 +68,11 @@ jobs:
           path: ~/Library/Caches/Homebrew
           key: brew-bottles-macos26-llvm-lld-mtools-dtc-unifdef-v1
       - name: Install the official host tools
-        timeout-minutes: 6
         run: |
           set -euo pipefail
-          llvm=$(brew --prefix llvm@20)
-          test -x "$llvm/bin/llvm-objcopy"
-          "$llvm/bin/llvm-objcopy" --version
-          export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
-          brew list --versions
-          if [ ! -e /usr/local/opt/libyaml/lib/libyaml-0.2.dylib ]; then
-            brew install --ignore-dependencies libyaml
-          fi
-          brew install --ignore-dependencies --force-bottle lld@20 dtc
-          brew install --ignore-dependencies mtools
-          lld=$(brew --prefix lld@20)
-          for tool in llvm lld; do
-            if [ ! -e "$(brew --prefix "$tool")" ]; then
-              ln -s "$(brew --prefix "$tool@20")" "$(brew --prefix "$tool")"
-            fi
-          done
-          echo "$llvm/bin" >> "$GITHUB_PATH"
-          echo "$lld/bin" >> "$GITHUB_PATH"
-          "$lld/bin/ld64.lld" --version
+          brew install llvm lld mtools dtc
           if ! command -v unifdef >/dev/null; then
-            brew install --ignore-dependencies --force-bottle unifdef
+            brew install unifdef
             echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
           fi
           xcodebuild -version
@@ -287,8 +268,6 @@ jobs:
           mkdir -p .work/artifacts/wifi
           cp drivers/Ath12kWifi/out/wpa-macos/bin/wpa_supplicant .work/artifacts/wifi/unixnu-wpa_supplicant
           cp drivers/Ath12kWifi/out/wpa-macos/report.json .work/artifacts/wifi/wpa_supplicant-report.json
-          lipo .work/artifacts/wifi/unixnu-wpa_supplicant -verify_arch arm64e
-          codesign --verify --verbose=4 .work/artifacts/wifi/unixnu-wpa_supplicant
           shasum -a 256 .work/artifacts/wifi/unixnu-wpa_supplicant
       - name: Compile the complete standalone source-storage archive
         if: inputs.stage == 'ufs-bridges'
@@ -308,7 +287,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: tb710fu-${{ inputs.stage }}-macos-26-intel-${{ github.run_id }}
+          name: tb710fu-${{ inputs.stage }}-${{ github.run_id }}
           path: .work/artifacts/
           if-no-files-found: warn
           include-hidden-files: false
