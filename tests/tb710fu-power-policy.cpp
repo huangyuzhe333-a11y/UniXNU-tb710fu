@@ -2,8 +2,53 @@
 #include "../package/Tb710fuPowerPolicy.h"
 #include <cassert>
 
+static void gpuVoteLimits() {
+    using namespace TbPower;
+    const unsigned normal = gpuTableTop(13, 14), startup = gpuTableTop(5, 14);
+    assert(normal == 12 && startup == 4);
+    assert(gpuTableTop(0, 14) == 1 && gpuTableTop(1, 14) == 1 && gpuTableTop(16, 14) == 1);
+    // Losing BCL after a successful handshake revokes the high vote immediately.
+    assert(gpuCeiling(normal, true) == 12 && gpuCeiling(normal, false) == 4);
+    assert(gpuCeiling(startup, true) == 4 && gpuCeiling(3, false) == 3);
+    assert(limitGpuVote(Balanced, 12, 12, normal, true, false, 840) == 12);
+    assert(limitGpuVote(Balanced, 12, 12, normal, true, false, 875) == 9);
+    assert(limitGpuVote(Balanced, 12, 12, normal, true, false, 909) == 6);
+    assert(limitGpuVote(Saver, 12, 12, normal, true, false, 700) == 8);
+    assert(limitGpuVote(Saver, 12, 12, normal, true, false, 840) == 6);
+    for (int mode = Balanced; mode <= Performance; ++mode) {
+        const auto &p = thermalPolicy(mode);
+        // A high diagnostic request follows the same limits as an automatic ramp.
+        for (unsigned request = 1; request <= normal; ++request) {
+            assert(limitGpuVote(mode, request, 12, normal, false, false, 600) == 1);
+            assert(limitGpuVote(mode, request, 12, normal, true, true, 935) == 1);
+            assert(limitGpuVote(mode, request, 12, startup, true, false, p.gpuCoolTemp - 1) <= 4);
+            assert(limitGpuVote(mode, request, 12, normal, true, true, p.gpuCoolTemp) <= p.gpuCoolCap);
+            assert(limitGpuVote(mode, request, 1, normal, true, true, p.gpuResumeTemp + 1) == 1);
+            assert(limitGpuVote(mode, request, 12, normal, true, false, 600) <= request);
+        }
+    }
+}
+
 int main() {
     using namespace TbPower;
+    gpuVoteLimits();
+    {
+        GpuSample sample{};
+        unsigned mhz = 0, pct = 0, dc = 0;
+        assert(!sample.read(100, 25, mhz, pct, dc));
+        sample.publish(100, 578, 95, 622, true);
+        assert(!sample.read(99, 25, mhz, pct, dc));
+        assert(sample.read(125, 25, mhz, pct, dc) && mhz == 578 && pct == 95 && dc == 622);
+        assert(!sample.read(126, 25, mhz, pct, dc));
+        sample.publish(130, 578, 0, 620, false);
+        assert(!sample.read(131, 25, mhz, pct, dc));
+        sample.publish(140, 1, 0, 1, true);
+        assert(sample.read(141, 1, mhz, pct, dc) && mhz == 1 && pct == 0 && dc == 1);
+        sample.publish(150, 4095, 100, 1499, true);
+        assert(sample.read(151, 25, mhz, pct, dc) && mhz == 4095 && pct == 100 && dc == 1499);
+        sample.publish(152, 1, 101, 550, true);
+        assert(!sample.read(153, 25, mhz, pct, dc));
+    }
     assert(!valid(-1) && valid(0) && valid(1) && valid(2) && !valid(3));
     const auto &low = policies[Saver], &normal = policies[Balanced], &high = policies[Performance];
     for (unsigned i = 0; i < 4; ++i) {

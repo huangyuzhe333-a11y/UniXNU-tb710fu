@@ -912,6 +912,59 @@ static inline uint32_t computeCpuThermalTaperPm(int cpuTemp, int warmTemp, int h
     return static_cast<uint32_t>((cpuTemp - taperStart) * 1000 / (taperEnd - taperStart));
 }
 
+// Snapshot the existing governor. No register reads, I/O under the
+// governor lock, extra timers or changes to the power/thermal policy.
+struct sysctl_oid gPerfStatusOid;
+uint64_t gGovSampleTime;
+int gGovInputDeciC;
+uint32_t gGovTaperPm;
+
+int perfStatusControl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (req->newptr) return EPERM;
+    uint64_t maxAge = 0;
+    nanoseconds_to_absolutetime(2500000000ull, &maxAge);
+    unsigned votes[kDomains] = {}, busy[kDomains] = {};
+    if (!gLock || !IOLockTryLock(gLock)) return EAGAIN;
+    const uint64_t sample = gGovSampleTime;
+    const unsigned l3 = gL3.votedKHz / 1000u;
+    const int inputDeciC = gGovInputDeciC;
+    const unsigned taper = gGovTaperPm;
+    for (unsigned i = 0; i < kDomains; ++i) {
+        votes[i] = __atomic_load_n(&gDomain[i].votedKHz, __ATOMIC_RELAXED) / 1000u;
+        busy[i] = gCurBusyPm[i] / 10u;
+    }
+    IOLockUnlock(gLock);
+
+    const uint64_t now = mach_absolute_time();
+    if (!sample || now < sample || now - sample > maxAge) return EAGAIN;
+    uint64_t ageNs = 0;
+    absolutetime_to_nanoseconds(now - sample, &ageNs);
+    unsigned gpuMHz = 0, gpuPct = 0, gpuDeciC = 0;
+    const bool gpu = tb710fu_dcvs_sample()->read(now, maxAge, gpuMHz, gpuPct, gpuDeciC);
+    char text[384];
+    const int len = snprintf(text, sizeof text,
+        "v=1 mode=%d age_ms=%u d0=%u d1=%u d2=%u d3=%u b0=%u b1=%u b2=%u b3=%u "
+        "l3=%u governor_dc=%d taper_pm=%u gpu_valid=%u gpu_mhz=%u gpu_pct=%u gpu_dc=%u",
+        tb710fu_power_mode(), static_cast<unsigned>(ageNs / 1000000ull),
+        votes[0], votes[1], votes[2], votes[3], busy[0], busy[1], busy[2], busy[3],
+        l3, inputDeciC, taper, gpu ? 1u : 0u, gpuMHz, gpuPct, gpuDeciC);
+    if (len < 0 || static_cast<size_t>(len) >= sizeof text) return EOVERFLOW;
+    return SYSCTL_OUT(req, text, static_cast<size_t>(len) + 1u);
+}
+
+void registerPerfStatus() {
+    auto &oid = gPerfStatusOid;
+    oid.oid_parent = &sysctl__kern_children;
+    oid.oid_number = OID_AUTO;
+    oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    oid.oid_name = "tb710fu_perf_status";
+    oid.oid_handler = perfStatusControl;
+    oid.oid_fmt = "A";
+    oid.oid_descr = "SM8650 cached EPSS and GPU votes (MHz), busy (%) and governor input (deci-C)";
+    oid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&oid);
+}
+
 void governorThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "tb710fu-cpufreq");
     unsigned peerEnabled = 1;
@@ -920,6 +973,7 @@ void governorThread(void *, wait_result_t) {
     uint64_t peerMaxAge = 0;
     nanoseconds_to_absolutetime(128000000ull, &peerMaxAge);
     registerPowerMode();
+    registerPerfStatus();
     registerPerfControl();
     bool advertised = false;
     uint64_t lastIdle[kCpus] = {};
@@ -1278,6 +1332,9 @@ void governorThread(void *, wait_result_t) {
                 }
             }
         }
+        gGovSampleTime = t;
+        gGovInputDeciC = cpuTemp; // may be the existing GPU fallback if CPU TSENS is unavailable
+        gGovTaperPm = thermalTaperPm;
         if (winNs >= 10000000000ull) {
             gGovWindowNs = winNs;
             for (unsigned d = 0; d < kDomains; ++d) {
