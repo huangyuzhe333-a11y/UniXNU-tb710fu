@@ -63,6 +63,15 @@ tb710fu-touch=3 tb710fu-keys=1
 | `tb710fu-data-partition=<GPT name>` | Unset | Defaults to the root partition. A distinct name selects a separate non-overlapping partition for persistent Data, logs and exports. This selects an existing layout and does not migrate data. |
 | `sheng-data-persist=2 data-persist=2` | `2` | Mounts the persistent APFS Data volume on UFS without wiping it. Pass `data-reset=1` **only** when intentionally re-initializing Data from `data.dbr`. |
 
+For the persistent UFS profile, set both keys under `[payload.adt]`.
+`packed_data_ramdisk = true` keeps the DBRDISK1 seed mapped at
+`/chosen/memory-map/PackedRAMDisk`. `persistent_data = true` tells UniXNU
+to omit `/chosen/ephemeral-storage`.
+A conflicting temporary storage flag can prevent usermanagerd from initializing
+the persona manager at login. Inspect the packaged `kernel.macho.adt` when
+reusing a carrier. Updating the kernel alone leaves the old tree in place.
+RAM-only profiles must retain their own storage policy.
+
 > **`data-reset=1` must never stay in a package that ships to the device.**
 > `NativeRamBlock.cpp` reads it on *every* boot (`discardRequested()`:
 > `v == 1 || v == 2`) and drops the overlay's persisted pages, so Data silently
