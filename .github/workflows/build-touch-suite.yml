@@ -2,6 +2,9 @@ name: TB710FU Build Userspace Touch Suite (V22)
 
 on:
   push:
+    paths:
+      - 'tools/tb710fu-touch-suite/**'
+      - 'assets/verified/sensors.pack'
     branches:
       - "build-full-v22-*"
       - "build-v21-tb710fu-20261227"

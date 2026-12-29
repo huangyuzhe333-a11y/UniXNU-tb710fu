@@ -16,13 +16,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: tb710fu-macos-gpu-addon
+  group: tb710fu-macos-gpu-addon-${{ github.ref }}
   cancel-in-progress: false
 
 env:
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ENV_HINTS: 1
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
   DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
   UNIXNU_COMMIT: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
   MESA_COMMIT: 85fda3b36405bcaea8bffc64aa4f2651dc90770d
@@ -31,7 +32,7 @@ env:
 jobs:
   gpu-addon:
     name: macos27 NativeMetal V2 (A750, zero Vulkan)
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
       - name: Check out TB710FU repo
@@ -59,12 +60,23 @@ jobs:
         with:
           python-version: '3.13'
 
-      - name: Install macOS build tools (llvm, bison, ninja, meson, rust 1.98.0)
+      - name: Install macOS build tools (preinstalled llvm@22/20 + ninja, bison, meson, rust 1.98.0)
         run: |
           set -euo pipefail
-          brew install llvm bison ninja
+          if [ -d "$(brew --prefix llvm@22 2>/dev/null)/bin" ] && [ -x "$(brew --prefix llvm@22)/bin/llvm-objcopy" ]; then
+            llvm="$(brew --prefix llvm@22)"
+          else
+            llvm="$(brew --prefix llvm@20)"
+          fi
+          test -x "$llvm/bin/llvm-objcopy"
+          echo "$llvm/bin" >> "$GITHUB_PATH"
+          if ! command -v ninja >/dev/null 2>&1; then
+            python3 -m pip install --quiet ninja
+          fi
+          if [ ! -x "$(brew --prefix bison 2>/dev/null)/bin/bison" ]; then
+            brew install --ignore-dependencies --force-bottle bison || brew install --ignore-dependencies bison
+          fi
           echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
           python3 -m pip install --quiet -r .work/UniXNU/scripts/requirements-adreno-compiler.txt
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
           cargo +1.98.0 --version
