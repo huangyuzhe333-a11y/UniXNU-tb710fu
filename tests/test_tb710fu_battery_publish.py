@@ -87,7 +87,7 @@ struct Service {
 };
 struct AppleSmartBatteryPack : Service {};
 struct AppleSmartBatteryBank : Service {};
-struct Power {
+struct Power : Service {
     Tb710fuBattmgr bm{};
     Values data, staged, top;
     unsigned percent = 101, maximum = 0, capacityUpdates = 0;
@@ -123,9 +123,15 @@ int main() {
         p.bm.valid |= 1u << field;
         p.bm.value[field] = v;
     };
+    p.bm.usb_session = 7; p.bm.limit_sets = 2;
+    p.bm.limit_tries = 3; p.bm.limit_result = -5;
     read(BmDesign, 8860000); read(BmFull, 8860000); read(BmCycles, 106);
     read(BmCapacity, 7320); read(BmCharge, 6400123);
     p.publish();
+    CHECK(p.ids.at("Tb710fuUsbSession") == 7);
+    CHECK(p.ids.at("Tb710fuUsbLimitSets") == 2);
+    CHECK(p.ids.at("Tb710fuUsbLimitTries") == 3);
+    CHECK(p.ids.at("Tb710fuUsbLimitResult") == -5);
     Values expected = {{"DesignCapacity", 8860}, {"FullChargeCapacity", 8860},
         {"MaxCapacity", 8860}, {"NominalChargeCapacity", 8860}, {"AppleRawMaxCapacity", 8860},
         {"RemainingCapacity", 6400}, {"AppleRawCurrentCapacity", 6400},
