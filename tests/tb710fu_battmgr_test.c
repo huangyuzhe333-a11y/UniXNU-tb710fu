@@ -893,7 +893,9 @@ static void test_configured_sdp(void)
     runCycle(&bm, 0);  /* readback now reports PD */
     CHECK(!bm.limit_due && bm.limit_sets == 1);
     usb_cycle(&bm, 1, 2000000, 100000, -1, 1);
-    CHECK(bm.limit_due == 500000);
+    CHECK(bm.limit_due == 1500000);
+    usb_cycle(&bm, 5, 2000000, 450000, -1, 1);
+    CHECK(bm.limit_due == 2000000);
     tb710fu_battmgr_usb_session(&bm, 0);
     CHECK(tb710fu_battmgr_next(&bm, out) == 0);  /* removed before send */
     tb710fu_battmgr_usb_session(&bm, 2);
@@ -906,7 +908,13 @@ static void test_configured_sdp(void)
     }
     for (unsigned port = 2; port <= 8; ++port) {
         usb_cycle(&bm, port, 2200000, 100000, -1, 3);
-        CHECK(!bm.limit_due);
+        if (port == 3) {
+            CHECK(bm.limit_due == 1500000);
+        } else if (port == 5) {
+            CHECK(bm.limit_due == 2000000);
+        } else {
+            CHECK(!bm.limit_due);
+        }
     }
     usb_cycle(&bm, 1, 450000, 0, -1, 3);
     CHECK(!bm.limit_due);
