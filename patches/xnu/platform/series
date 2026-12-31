@@ -43,3 +43,4 @@
 0048-tb710fu-dt-property-miss-fallback.patch
 0052-tb710fu-owner-volume-group.patch
 0052-tb710fu-rtc-utc-provider.patch
+0055-tb710fu-pen-sleep-display-tickle.patch

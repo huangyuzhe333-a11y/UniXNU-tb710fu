@@ -442,7 +442,9 @@ bool switchDwc3Role(bool host)
         // Clear UX_EXIT_PX (bit 27) and SUSPHY (bit 17) before PHY init per Linux dwc3_ss_phy_setup.
         gbl.va[0x2c0 / 4] = gbl.va[0x2c0 / 4] & ~((1u << 27) | (1u << 17));
         barrier();
-        (void)Usb3Phy::start(qs, usb3Mode == 2, usb3Mode == 5);
+        /* Latch USB3+DP combo mode in QMP DP_COM during COM_SW_RESET on default mode 8 too,
+         * so later DP Alt-Mode bring-up on a USB3+HDMI dock does not need to hot-flip PHY_MODE_CTRL. */
+        (void)Usb3Phy::start(qs, usb3Mode == 2, usb3Mode == 5 || (usb3Mode == 8 && !DpCtrl::gDp.disabled));
     }
     if (!host && Usb3Phy::state.suspendAfterStart) {
         // Undo the host setting while PIPE is still selected, before CDC clock recovery.
@@ -1736,6 +1738,7 @@ extern "C" void tb710fu_dp_altmode_update(uint8_t port, uint8_t orientation, uin
                                           uint16_t svid, uint8_t pin_assignment,
                                           uint8_t hpd_state, uint8_t hpd_irq)
 {
+    if (DpCtrl::gDp.disabled) return;
     if (!DpCtrl::gDp.started || !DpCtrl::gDp.lock) {
         DpCtrl::gDp.port = port;
         DpCtrl::gDp.orientation = orientation;
@@ -1749,13 +1752,13 @@ extern "C" void tb710fu_dp_altmode_update(uint8_t port, uint8_t orientation, uin
         return;
     }
     IOLockLock(DpCtrl::gDp.lock);
-    const bool changed = (DpCtrl::gDp.port != port) ||
-                         (DpCtrl::gDp.orientation != orientation) ||
-                         (DpCtrl::gDp.muxCtrl != mux_ctrl) ||
-                         (DpCtrl::gDp.svid != svid) ||
-                         (DpCtrl::gDp.pinAssignment != pin_assignment) ||
-                         (DpCtrl::gDp.hpdState != hpd_state) ||
-                         (hpd_irq != 0u);
+    const bool linkCfgChanged = (DpCtrl::gDp.port != port) ||
+                                (DpCtrl::gDp.orientation != orientation) ||
+                                (DpCtrl::gDp.muxCtrl != mux_ctrl) ||
+                                (DpCtrl::gDp.svid != svid) ||
+                                (DpCtrl::gDp.pinAssignment != pin_assignment);
+    const bool newConfig = linkCfgChanged || DpCtrl::gDp.hpdState != hpd_state;
+    const bool changed = newConfig || hpd_irq != 0u;
     DpCtrl::gDp.port = port;
     DpCtrl::gDp.orientation = orientation;
     DpCtrl::gDp.muxCtrl = mux_ctrl;
@@ -1765,9 +1768,9 @@ extern "C" void tb710fu_dp_altmode_update(uint8_t port, uint8_t orientation, uin
     DpCtrl::gDp.hpdIrq = hpd_irq;
     DpCtrl::gDp.altNotifyCount++;
     if (changed) {
-        if (hpd_irq != 0u) {
-            DpCtrl::gDp.retrainReq = true;
-        }
+        /* Never let a following HPD IRQ coalesce away an unplug or mode change. */
+        if (newConfig) DpCtrl::gDp.faultHold = 0;
+        DpCtrl::gDp.retrainReq |= newConfig;
         DpCtrl::gDp.workPending = true;
         IOLockWakeup(DpCtrl::gDp.lock, &DpCtrl::gDp.workPending, false);
     }

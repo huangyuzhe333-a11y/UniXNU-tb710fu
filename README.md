@@ -4,6 +4,9 @@ Clean-room [UniXNU](https://github.com/UniXNU/UniXNU) port bringing native **mac
 
 > **Status**: [`STATUS.md`](STATUS.md) · **Build & Flash Skill (中文)**: [`docs/skills/tb710fu-build-flash/SKILL.md`](docs/skills/tb710fu-build-flash/SKILL.md) · **Sponsor**: [赞赏码](assets/sponsor/reward-qrcode.png) · [说明](docs/SPONSOR.md)
 
+See [CPU and GPU idle policy](docs/PERFORMANCE_IDLE.md) for the automatic
+mode, thermal limits and the read-only counters.
+
 ## Hardware Target
 
 | Component | Lenovo TB710FU Specification |
@@ -57,6 +60,8 @@ Clean-room [UniXNU](https://github.com/UniXNU/UniXNU) port bringing native **mac
   ```
 
 ## Key Technical Notes
+
+- [USB-C DisplayPort and DP-to-HDMI docks](docs/EXTERNAL_DISPLAY.md): supported paths, link diagnostics, mode selection, and fallback.
 
 - **4 KiB XNU vs. 16 KiB APFS `decmpfs`**: Never inject single-page `text-fixup` patches into compressed dyld shared cache pages on 4 KiB XNU (triggers `apfs_pagein` `error 94` `EAUTH`).
 - **USB 3.0 OTG & CDC**: `Tb710fuOtg` defaults to `kern.tb710fu_otg_usb3=8` (5 Gbps); pass `tb710fu-otg-usb3=0` for USB 2.0 fallback.

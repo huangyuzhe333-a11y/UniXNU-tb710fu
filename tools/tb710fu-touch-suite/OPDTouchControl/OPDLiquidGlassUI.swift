@@ -285,8 +285,17 @@ struct OPDHUDContent {
 @available(macOS 26.0, *)
 struct OPDGlassHUDView: View {
     let content: OPDHUDContent
+    var pen: TBPenBanner? = nil
 
     var body: some View {
+        if let pen {
+            TBPenHUD(banner: pen).id(pen.attached)
+        } else {
+            systemNotice
+        }
+    }
+
+    private var systemNotice: some View {
         HStack(spacing: 12) {
             ZStack {
                 Circle()
@@ -324,7 +333,8 @@ final class OPDGlassHUDController {
     private let panel: NSPanel
     private let hosting: NSHostingView<OPDGlassHUDView>
     private var hideTimer: Timer?
-    private var showingPen = false
+    private var showingPen: Bool?
+    private var presentation: UInt64 = 0
 
     init() {
         let rect = NSRect(x: 0, y: 0, width: 320, height: 80)
@@ -380,43 +390,51 @@ final class OPDGlassHUDController {
         show(content: c)
     }
 
-    func updatePen(_ content: OPDHUDContent?) {
-        if let content {
-            show(content: content, forPen: true)
-        } else if showingPen {
-            showingPen = false
+    func updatePen(_ pen: TBPenBanner?) {
+        if let pen {
+            show(content: .init(icon: "pencil.tip", title: pen.title, subtitle: pen.subtitle), pen: pen)
+        } else if showingPen != nil {
+            presentation &+= 1
+            showingPen = nil
             hideTimer?.invalidate()
             hideTimer = nil
             panel.orderOut(nil)
         }
     }
 
-    func show(content: OPDHUDContent, forPen: Bool = false) {
-        showingPen = forPen
+    func show(content: OPDHUDContent, pen: TBPenBanner? = nil) {
+        let updating = pen != nil && showingPen == pen?.attached && panel.isVisible
+        showingPen = pen?.attached
+        presentation &+= 1
+        let current = presentation
         hideTimer?.invalidate()
         hideTimer = nil
-        hosting.rootView = OPDGlassHUDView(content: content)
+        hosting.rootView = OPDGlassHUDView(content: content, pen: pen)
         if let scr = opdBuiltinNSScreen() {
             let vf = scr.visibleFrame
-            panel.setFrameOrigin(NSPoint(x: round(vf.midX - panel.frame.width * 0.5), y: round(vf.minY + 38)))
+            let y = pen == nil ? vf.minY + 38 : vf.maxY - panel.frame.height - 6
+            panel.setFrameOrigin(NSPoint(x: round(vf.midX - panel.frame.width * 0.5), y: round(y)))
         }
-        panel.alphaValue = 0
+        if !updating { panel.alphaValue = 0 }
         panel.orderFrontRegardless()
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.16
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
             panel.animator().alphaValue = 1.0
         }
-        hideTimer = Timer.scheduledTimer(withTimeInterval: 1.45, repeats: false) { [weak self] _ in
+        hideTimer = Timer.scheduledTimer(withTimeInterval: pen == nil ? 1.45 : 2.4, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.presentation == current else { return }
                 NSAnimationContext.runAnimationGroup({ ctx in
                     ctx.duration = 0.28
                     ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
                     self.panel.animator().alphaValue = 0.0
                 }, completionHandler: { [weak self] in
                     Task { @MainActor [weak self] in
-                        if let self, self.panel.alphaValue < 0.05 { self.panel.orderOut(nil) }
+                        if let self, self.presentation == current, self.panel.alphaValue < 0.05 {
+                            self.showingPen = nil
+                            self.panel.orderOut(nil)
+                        }
                     }
                 })
             }
@@ -579,6 +597,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private var sessionInactiveObserver: NSObjectProtocol?
     private var screenSleepObserver: NSObjectProtocol?
     private var screenWakeObserver: NSObjectProtocol?
+    private var powerObservers: [NSObjectProtocol] = []
     private var lockKeyboard: OPDLockKeyboard?
     private var penRefresh: LenovoPenRefresh?
 
@@ -789,14 +808,33 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             suspensionBehavior: .deliverImmediately
         )
         let wsnc = NSWorkspace.shared.notificationCenter
+        // Do not use setDesktopPaused for system power messages. A display
+        // or console edge owns the existing BLE session and battery policy.
+        for (name, sleeping) in [(NSWorkspace.willSleepNotification, true),
+                                 (NSWorkspace.didWakeNotification, false)] {
+            powerObservers.append(wsnc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                if sleeping {
+                    OPDUnlockDaemonClient.noteSystemWillSleep()
+                } else {
+                    OPDAudioIdleService.requestRelease()
+                    OPDUnlockDaemonClient.noteSystemDidWake()
+                }
+                MainActor.assumeIsolated {
+                    self?.telemetry.penAssist.systemSleepChanged(sleeping)
+                    self?.telemetry.audioOutput.polling.systemSleeping = sleeping
+                }
+            })
+        }
         sessionActiveObserver = wsnc.addObserver(
             forName: NSWorkspace.sessionDidBecomeActiveNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            OPDAudioIdleService.requestRelease()
             MainActor.assumeIsolated {
                 self?.focusMonitor?.desktopSessionBecameActive()
                 if self?.focusMonitor?.isSessionScreenLocked() == false {
+                    self?.kbdController?.desktopAudioRestored()
                     self?.penRefresh?.setLocked(false)
                     self?.telemetry.setDesktopPaused("lock", false)
                 }
@@ -806,6 +844,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         sessionInactiveObserver = wsnc.addObserver(
             forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
+            OPDUnlockDaemonClient.noteSessionResigned()
             MainActor.assumeIsolated {
                 self?.focusMonitor?.desktopSessionResigned()
                 self?.transitionController?.dismiss()
@@ -827,6 +866,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             queue: .main
         ) { _ in
+            OPDAudioIdleService.requestRelease()
             OPDUnlockDaemonClient.noteDisplayDidWake()
         }
         // Start checking at Ctrl+Cmd+Q. The system lock still needs to be confirmed.
@@ -859,6 +899,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         setupStandardMainMenu()
         telemetry.restoreBoardSettings()
         penRefresh = LenovoPenRefresh()
+        penRefresh?.onDockChange = { [weak self] in self?.telemetry.refreshPenDock() }
         penRefresh?.start()
         store.start()
         lockKeyboard = OPDLockKeyboard(bridge: store.bridge) {
@@ -873,6 +914,14 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         telemetry.reconcilePolling()
         syncControlWidgets()
         updateKeyboardStatusItem()
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        telemetry.audioOutput.polling.appActive = true
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        telemetry.audioOutput.polling.appActive = false
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -894,6 +943,8 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleScreenIsUnlockedNotification(_ note: Notification) {
+        // A release hint is safe even when the console handoff is incomplete.
+        OPDAudioIdleService.requestRelease()
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.lockKeyboard?.reconcile()
@@ -920,10 +971,13 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        OPDAudioIdleService.requestRelease()
         lockKeyboard?.stop()
         penRefresh?.stop()
         DistributedNotificationCenter.default().removeObserver(self)
         let wsnc = NSWorkspace.shared.notificationCenter
+        for observer in powerObservers { wsnc.removeObserver(observer) }
+        powerObservers.removeAll()
         if let obs = sessionActiveObserver {
             wsnc.removeObserver(obs)
             sessionActiveObserver = nil
@@ -1103,6 +1157,15 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
 struct OPDTouchControlMain {
     static func main() {
         let args = CommandLine.arguments
+        if args.count == 2 && args[1] == "--sleep-lock-status" {
+            let immediate = OPDNativeSleepPolicy.immediate().map { $0 ? "yes" : "no" } ?? "unknown"
+            print("immediate=\(immediate) owner=\(OPDNativeSleepPolicy.personalConsole())")
+            return
+        }
+        if args.count == 2 && args[1] == "--audio-idle-status" {
+            print(OPDAudioIdlePackage.diagnostic())
+            return
+        }
         if args.count >= 3 && args[1] == "--set-mode" {
             OPDTouchBridge.postRemoteCommand("org.unixnu.opdtouch.SetMode", object: args[2]); return
         }

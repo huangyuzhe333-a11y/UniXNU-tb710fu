@@ -14,6 +14,10 @@ typedef long user_ssize_t;
 typedef long off_t;
 #endif
 #define renameatx_np model_publish
+#ifdef _WIN32
+// Keep the modeled kernel operation distinct from the host C runtime.
+#define unlink model_unlink
+#endif
 #ifndef RENAME_EXCL
 #define RENAME_EXCL 4
 #endif

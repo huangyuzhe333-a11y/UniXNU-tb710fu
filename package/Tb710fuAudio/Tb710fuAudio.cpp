@@ -67,6 +67,7 @@ char native_tb710fu_audio_owner[32];
  * queries, 6 the last refused selector, 7 dropped capture periods (kernel). */
 volatile int32_t native_tb710fu_audio_hal[8];
 static volatile uint32_t micReport[5];
+static uint32_t audioIdleArms, audioInboxWakes;
 uint32_t tb710fu_qup1_vote_update(uint32_t mask, uint32_t value) __attribute__((weak_import));
 vm_offset_t tb710fu_cdc_smmu_va(void) __attribute__((weak_import));
 IOLock *tb710fu_apps_smmu_lock(void) __attribute__((weak_import));
@@ -206,9 +207,15 @@ static int ampRead(void *context, uint16_t address, uint16_t *value)
 void Tb710fuAudioDevice::linkState(void *context, int up)
 {
     Tb710fuAudioDevice *self = static_cast<Tb710fuAudioDevice *>(context);
-    if (!up && __atomic_load_n(&self->linkUp, __ATOMIC_RELAXED))
+    IOSimpleLockLock(self->ringLock);
+    const bool wasUp = __atomic_load_n(&self->linkUp, __ATOMIC_RELAXED) != 0;
+    if (!up && wasUp)
         __atomic_add_fetch(&self->linkEpoch, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&self->linkUp, up ? 1u : 0u, __ATOMIC_RELEASE);
+    const bool wake = self->idleArmed && wasUp != (up != 0);
+    if (wake) self->idleArmed = false;
+    IOSimpleLockUnlock(self->ringLock);
+    if (wake) self->inbox->interruptOccurred(nullptr, nullptr, 0);
 }
 
 void Tb710fuAudioDevice::linkReceive(void *context, const uint8_t *data, uint32_t length)
@@ -222,23 +229,28 @@ void Tb710fuAudioDevice::linkReceive(void *context, const uint8_t *data, uint32_
         slot.length = length;
         self->ringCount++;
     }
+    const bool wake = self->idleArmed;
+    self->idleArmed = false;
     IOSimpleLockUnlock(self->ringLock);
+    if (wake) self->inbox->interruptOccurred(nullptr, nullptr, 0);
 }
 
 extern "C" bool tb710fu_backlight_is_off(void);
+
+// GLINK may be holding its client lock. Only the audio workloop may
+// service an inbox event, never acquire stateLock from a GLINK callback.
+void Tb710fuAudioDevice::onInbox(OSObject *owner, IOInterruptEventSource *, int)
+{
+    auto *self = static_cast<Tb710fuAudioDevice *>(owner);
+    __atomic_fetch_add(&audioInboxWakes, 1u, __ATOMIC_RELAXED);
+    self->tickOnce(self->tick);
+}
 
 void Tb710fuAudioDevice::onTick(OSObject *owner, IOTimerEventSource *sender)
 {
     Tb710fuAudioDevice *self = static_cast<Tb710fuAudioDevice *>(owner);
     if (!self) return;
-    self->tickOnce();
-    if (sender) {
-        const bool idle = (self->stage == Tb710fuAudioStreaming &&
-                           self->graph.step == Tb710fuGraphRunning &&
-                           self->streamMask == 0u &&
-                           __atomic_load_n(&self->ringCount, __ATOMIC_RELAXED) == 0u);
-        sender->setTimeoutMS(idle ? (tb710fu_backlight_is_off() ? 500u : 100u) : kTickMs);
-    }
+    self->tickOnce(sender);
 }
 
 /* ------------------------------ bring-up stages ------------------------------ */
@@ -540,10 +552,8 @@ void Tb710fuAudioDevice::enablePlaybackAmps(uint64_t now)
      * when the DSP's hardware endpoint actually starts streaming - later than the first write.
      * Keep polling for half a minute instead of giving up after one second; the earlier window
      * expired long before the clock appeared and left the parts muted for the whole session. */
-    constexpr uint32_t kAttempts = 600;
-    constexpr uint64_t kRetryUs = 50000u;
-    if (!graph.write_done || ampEnableAttempts >= kAttempts || now < ampEnableAfterUs) return;
-    ampEnableAfterUs = now + kRetryUs;
+    if (!graph.write_done || ampEnableAttempts >= kAmpEnableAttempts || now < ampEnableAfterUs) return;
+    ampEnableAfterUs = now + kAmpRetryMs * 1000ull;
     ++ampEnableAttempts;
     bool pending = false;
     for (auto &part : amp) {
@@ -553,11 +563,11 @@ void Tb710fuAudioDevice::enablePlaybackAmps(uint64_t now)
             printf("TB710FU audio: amp 0x%02x output enabled SYSST=0x%04x\n", part.address, part.status_word);
         } else {
             pending = true;
-            if (ampEnableAttempts == kAttempts)
+            if (ampEnableAttempts == kAmpEnableAttempts)
                 printf("TB710FU audio: amp 0x%02x remains muted SYSST=0x%04x\n", part.address, part.status_word);
         }
     }
-    if (!pending) ampEnableAttempts = kAttempts;
+    if (!pending) ampEnableAttempts = kAmpEnableAttempts;
 }
 
 /* Vote for the secondary interface's internal bit clock before opening the speaker graph. */
@@ -1109,7 +1119,47 @@ void Tb710fuAudioDevice::serviceRing()
     }
 }
 
-void Tb710fuAudioDevice::tickOnce()
+// Both scheduling paths hold stateLock. Publish the idle decision under
+// ringLock only after the last queue/epoch check. A later GLINK callback
+// queues one workloop action, without racing the timer generation.
+void Tb710fuAudioDevice::scheduleTick(IOTimerEventSource *sender)
+{
+    if (!sender) return;
+    unsigned ms = kTickMs;
+    if (tb710fu_graph_idle(&graph, streamMask)) {
+        const bool dark = tb710fu_backlight_is_off();
+        ms = dark ? 500u : 100u; // terminal graph or no software interrupt
+        if (graph.step == Tb710fuGraphRunning) {
+            IOSimpleLockLock(ringLock);
+            const bool quiet = !ringCount && linkReady();
+            idleArmed = quiet && inbox;
+            IOSimpleLockUnlock(ringLock);
+            if (!quiet) {
+                ms = kTickMs;
+            } else if (stage == Tb710fuAudioStreaming && graph.write_done &&
+                       ampEnableAttempts < kAmpEnableAttempts) {
+                ms = kAmpRetryMs;
+            } else if (inbox) {
+                // The HAL can change its shared diagnostic counters without
+                // sending a command. Keep a bounded maintenance sample.
+                ms = dark ? 5000u : 2000u;
+                __atomic_fetch_add(&audioIdleArms, 1u, __ATOMIC_RELAXED);
+            }
+        }
+    }
+    sender->setTimeoutMS(ms);
+}
+
+void Tb710fuAudioDevice::startActiveTick()
+{
+    if (!tick) return;
+    IOSimpleLockLock(ringLock);
+    idleArmed = false;
+    IOSimpleLockUnlock(ringLock);
+    tick->setTimeoutMS(kTickMs);
+}
+
+void Tb710fuAudioDevice::tickOnce(IOTimerEventSource *sender)
 {
     const uint64_t now = nowUs();
     uint32_t reachedStage = Tb710fuAudioOff;
@@ -1202,6 +1252,9 @@ void Tb710fuAudioDevice::tickOnce()
     micReport[2] = graph.read_started;
     micReport[3] = sharedHeader ? __atomic_load_n(&sharedHeader->captured, __ATOMIC_ACQUIRE) : 0;
     micReport[4] = sharedHeader ? __atomic_load_n(&sharedHeader->fetched, __ATOMIC_ACQUIRE) : 0;
+    // Serialize rearming with startStop so a stale idle decision cannot
+    // overwrite the 4 ms deadline requested by a newly started stream.
+    scheduleTick(sender);
     IOLockUnlock(stateLock);
     // Publish the transition outside the audio locks, after the DSP has answered.
     if (reachedStage) setProperty("tb710fu-audio-stage", (unsigned long long)reachedStage, 32);
@@ -1287,6 +1340,9 @@ static void survey()
 
 extern "C" void tb710fu_audio_report(void)
 {
+    printf("TB710FU audio-idle: arms=%u inbox_wakes=%u\n",
+           __atomic_load_n(&audioIdleArms, __ATOMIC_RELAXED),
+           __atomic_load_n(&audioInboxWakes, __ATOMIC_RELAXED));
     printf("TB710FU audio: stage=%d/%d amps=%d/%d wr=%d err=%x gpr=%d/%d/%d step=%d st=%x i2c=%d/%d playback-done=%d text=%s\n",
            native_tb710fu_audio_stats[0], native_tb710fu_audio_stats[1],
            native_tb710fu_audio_stats[2], native_tb710fu_audio_stats[3],
@@ -1343,6 +1399,11 @@ bool Tb710fuAudioDevice::setup()
     loop = IOWorkLoop::workLoop();
     tick = IOTimerEventSource::timerEventSource(this, &Tb710fuAudioDevice::onTick);
     if (!ringLock || !loop || !tick || loop->addEventSource(tick) != kIOReturnSuccess) return false;
+    inbox = IOInterruptEventSource::interruptEventSource(this, &Tb710fuAudioDevice::onInbox);
+    if (inbox && loop->addEventSource(inbox) != kIOReturnSuccess) {
+        inbox->release();
+        inbox = nullptr; // retain the original bounded polling fallback
+    }
     if (!bringUpI2c()) return false;
     if (!bringUpAmps()) return false;
     if (options.stage == Tb710fuAudioGraphOpen && !startGraph(false)) return false;

@@ -51,7 +51,7 @@ Two facts matter because they are *absences*:
   XNU wake-clock catch-up uses a kernel anchor instead: the input worker records
   `(RTC counter, calendar wall time)` while awake and `PEGetUTCTimeOfDay()`
   returns `anchor_wall + (RTC_now - anchor_raw)` on wake (see
-  `patches/xnu/platform/0052-tb710fu-rtc-utc-provider.patch` and
+  `patches/xnu/platform/0054-tb710fu-rtc-utc-provider.patch` and
   `docs/POWER_BATTERY.md`).
 
 ## 2. How the panel is actually lit

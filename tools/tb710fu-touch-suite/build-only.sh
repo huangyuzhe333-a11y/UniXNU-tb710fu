@@ -44,6 +44,8 @@ xcrun clang++ -std=c++17 -Wall -Wextra -Werror "$repo/tests/tb710fu_motion_test.
 "$tests/motion"
 xcrun clang++ -std=c++17 -Wall -Wextra -Werror "$root/tests/tap_contact.cpp" -o "$tests/tap-contact"
 "$tests/tap-contact"
+xcrun clang++ -std=c++17 -Wall -Wextra -Werror "$root/tests/pen_tip.cpp" -o "$tests/pen-tip"
+"$tests/pen-tip"
 xcrun clang++ -std=c++17 -Wall -Wextra -Werror -I"$root/OPDUnlock" \
     "$root/tests/unlock_core_test.cpp" -o "$tests/unlock-core"
 "$tests/unlock-core"
@@ -83,12 +85,30 @@ xcrun clang++ -std=c++17 -fobjc-arc -O2 -Wall -Wextra -Werror -I"$repo/package/T
 "${swift[@]}" "$kbd/OPDKeyboardEngine.swift" "$root/tests/kbd_engine_swift_test.swift" -o "$tests/keyboard"
 "$tests/keyboard"
 
+# Append the host fixtures so the test can exercise private queue state.
+# The stand-in output nodes are scoped to this executable.
+cat "$kbd/OPDQuickTypeEngine.swift" "$root/tests/key_audio_idle.swift" > "$tests/key-audio.swift"
+"${swift[@]}" -framework AppKit -framework AVFoundation "$tests/key-audio.swift" -o "$tests/key-audio"
+"$tests/key-audio"
+
+"${swift[@]}" -warnings-as-errors -framework ServiceManagement -framework Combine \
+    "$ui/OPDAudioIdleService.swift" "$root/tests/audio_idle_service.swift" -o "$tests/audio-idle-service"
+"$tests/audio-idle-service"
+xcrun clang++ -std=c++17 -Wall -Wextra -Werror "$repo/tests/tb710fu_audio_session.cpp" -o "$tests/idle-session"
+"$tests/idle-session"
+bash "$repo/tools/tb710fu-audio-idle/build.sh" "$tests/idle" --test
+
 "${swift[@]}" -warnings-as-errors -framework CoreAudio "$ui/TB710FUAudio.swift" \
     "$root/tests/audio_settings.swift" -o "$tests/audio-settings"
 "$tests/audio-settings"
 "${swift[@]}" -framework CoreBluetooth -framework Combine "$ui/TBPenBattery.swift" \
     "$root/tests/pen_battery.swift" -o "$tests/pen-battery"
 "$tests/pen-battery"
+
+xcrun clang++ -std=c++17 -fobjc-arc -Wall -Wextra -Werror -O2 \
+    "$root/tests/pen_session.mm" -framework ApplicationServices -framework AppKit \
+    -framework CoreGraphics -framework IOKit -framework Foundation -o "$tests/pen-session"
+"$tests/pen-session"
 
 for tool in opd-display-scale opd-display-rotate; do
     xcrun clang -arch arm64 -mmacosx-version-min=26.0 -fobjc-arc -O2 \
@@ -103,6 +123,7 @@ verify_bundle() {
 bash "$ui/build_and_install.sh" "$out/OPDTouchControl"
 app="$out/OPDTouchControl/OPDTouchControl.app"
 verify_bundle "$app/Contents/PlugIns/OPDTouchControlWidget.appex"
+codesign --verify --strict "$app/Contents/MacOS/tb710fu-audiomxd-guard"
 verify_bundle "$app"
 (cd "$tests" && bash "$root/tests/control_install_test.sh" "$app")
 plutil -extract NSBluetoothAlwaysUsageDescription raw "$app/Contents/Info.plist" >/dev/null
@@ -135,7 +156,13 @@ if [ "$rime" -eq 1 ]; then
 fi
 if [ "$render" -eq 1 ]; then
     mkdir -p "$tests/render"
+    "${swift[@]}" -warnings-as-errors -framework AppKit -framework SwiftUI \
+        "$ui/OPDInteractionCore.swift" "$ui/TBPenHUD.swift" "$root/tests/pen_hud.swift" -o "$tests/pen-hud"
+    pen_png="$app/Contents/Resources/TabPenPro.png"
+    cmp "$ui/Resources/TabPenPro.png" "$pen_png"
+    "$tests/pen-hud" "$tests/render" "$pen_png"
     "${swift[@]}" -warnings-as-errors -framework AppKit -framework SwiftUI -framework CoreAudio \
+        -framework ServiceManagement "$ui/OPDAudioIdleService.swift" \
         "$ui/TB710FUAudio.swift" "$ui/TB710FUAudioView.swift" "$root/tests/audio_view.swift" -o "$tests/audio-view"
     "$tests/audio-view" "$tests/render"
     "${swift[@]}" -D OPD_KEYBOARD_RENDER_TEST \

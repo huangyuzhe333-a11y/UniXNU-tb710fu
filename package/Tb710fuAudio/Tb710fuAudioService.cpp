@@ -308,6 +308,12 @@ int Tb710fuAudioDevice::setMute(uint32_t mute)
 int Tb710fuAudioDevice::startStop(uint32_t mask, uint32_t on)
 {
     IOLockLock(stateLock);
+    // The user client only records a successful Start. A rejected Start
+    // may never be followed by a matching Stop, even on client close.
+    if (on && (graph.step != Tb710fuGraphRunning || !linkReady())) {
+        IOLockUnlock(stateLock);
+        return -1;
+    }
     if (on && (mask & 1u) && !(streamMask & 1u)) {
         ampEnableAttempts = 0;
         ampEnableAfterUs = 0;
@@ -321,11 +327,14 @@ int Tb710fuAudioDevice::startStop(uint32_t mask, uint32_t on)
         // A failed initialisation may be retried once on the next new recording.
         if (on && !micHwOk) micHwInitDone = 0;
     }
-    streamMask = on ? (streamMask | mask) : (streamMask & ~mask);
-    if (on && tick) tick->setTimeoutMS(kTickMs);
-    const int running = graph.step == Tb710fuGraphRunning && linkReady() ? 0 : -1;
+    if (on) startActiveTick();
+    // GLINK can change epoch while arming the timer. Publish the mask
+    // under stateLock only for accepted starts. Stop always releases it.
+    const bool ready = graph.step == Tb710fuGraphRunning && linkReady();
+    if (!on) streamMask &= ~mask;
+    else if (ready) streamMask |= mask;
     IOLockUnlock(stateLock);
-    return running;
+    return ready ? 0 : -1;
 }
 
 int Tb710fuAudioDevice::commitPlayback(uint32_t chunk)
@@ -363,6 +372,9 @@ int Tb710fuAudioDevice::commitPlayback(uint32_t chunk)
     __asm__ volatile("dsb sy" ::: "memory");
     const int rc = tb710fu_graph_write(&graph, playbackOffset, TB710FU_AUDIO_CHUNK_BYTES, nowUs());
     if (!rc) {
+        // Direct clients may submit PCM without a preceding stream start.
+        // Rearm only the first outstanding write, never postpone a burst.
+        if (!streamMask && graph.data_count == 1u) startActiveTick();
         sharedHeader->produced = sharedHeader->produced + 1u;
         sharedHeader->consumed = sharedHeader->consumed + 1u;
     }

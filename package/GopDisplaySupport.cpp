@@ -29,6 +29,7 @@
 #include <vm/memory_types.h>
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 extern "C" void clean_dcache64(addr64_t addr, unsigned count, int phys);
+extern "C" uint64_t mach_continuous_time(void);
 extern "C" vm_offset_t phystokv(uint64_t pa);
 extern "C" boolean_t pmap_valid_address(uint64_t physical);
 extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
@@ -42,9 +43,13 @@ extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
 #include <ptrauth.h>
 #include "GopDisplayTraits.h"
 #include "GopPanelPower.h"
+#include "Tb710fuDpApi.h"
 #include "Tb710fuInput/Tb710fuInput.h"
 extern "C" {
 #include "Tb710fuInput/Tb710fuBacklightCore.h"
+extern uint64_t tb710fu_touch_last_mach(void);
+extern int tb710fu_panel_switch_hz(unsigned targetHz);
+extern unsigned native_legacy_vblank_hz(void);
 }
 
 namespace {
@@ -444,12 +449,18 @@ Fn legacyFamilyFunction(uintptr_t fixtureAddress)
 constexpr uintptr_t kIoSurfaceRootMetaClassFixture = 0xfffffe000cc75990ull;
 constexpr uintptr_t kIoSurfaceMetaClassFixture = 0xfffffe000cc75818ull;
 constexpr uintptr_t kIoSurfaceRootLookupFixture = 0xfffffe000aef3e80ull;
+constexpr uintptr_t kIoSurfaceCreateFixture = 0xfffffe000aef4218ull;
+constexpr uintptr_t kIoSurfaceAllocateFixture = 0xfffffe000aede790ull;
 
 bool gIoSurfaceLookupProbed;
 bool gIoSurfaceLookupReady;
 IOService *gIoSurfaceRootService;
 using IoSurfaceRootLookupFn = OSObject *(*)(IOService *, uint32_t, void *);
+using IoSurfaceCreateFn = OSObject *(*)(OSObject *, void *, OSDictionary *);
+using IoSurfaceAllocateFn = IOReturn (*)(OSObject *);
 IoSurfaceRootLookupFn gIoSurfaceRootLookupFn;
+IoSurfaceCreateFn gIoSurfaceCreateFn;
+IoSurfaceAllocateFn gIoSurfaceAllocateFn;
 bool gIoSurfaceLookupHitLogged;
 
 bool ioSurfaceLookupPrepare(void)
@@ -497,15 +508,79 @@ bool ioSurfaceLookupPrepare(void)
     gIoSurfaceRootLookupFn = reinterpret_cast<IoSurfaceRootLookupFn>(
         ptrauth_sign_unauthenticated(reinterpret_cast<void *>(lookupAddr),
                                      ptrauth_key_function_pointer, 0));
+    const uintptr_t createAddr = kIoSurfaceCreateFixture + rootSlide;
+    const uintptr_t allocAddr = kIoSurfaceAllocateFixture + rootSlide;
+    if (ioavTextLooksLive(createAddr) && ioavTextLooksLive(allocAddr)) {
+        gIoSurfaceCreateFn = reinterpret_cast<IoSurfaceCreateFn>(
+            ptrauth_sign_unauthenticated(reinterpret_cast<void *>(createAddr),
+                                         ptrauth_key_function_pointer, 0));
+        gIoSurfaceAllocateFn = reinterpret_cast<IoSurfaceAllocateFn>(
+            ptrauth_sign_unauthenticated(reinterpret_cast<void *>(allocAddr),
+                                         ptrauth_key_function_pointer, 0));
+    }
     gIoSurfaceLookupReady = true;
     gIoSurfaceLookupProbed = true;
-    printf("TB710FU GopDisplay: IOSurfaceRoot lookup live (root=%p slide=%llx)\n",
-           (void *)gIoSurfaceRootService, (unsigned long long)rootSlide);
+    printf("TB710FU GopDisplay: IOSurfaceRoot lookup live (root=%p slide=%llx factory=%d)\n",
+           (void *)gIoSurfaceRootService, (unsigned long long)rootSlide,
+           (gIoSurfaceCreateFn && gIoSurfaceAllocateFn) ? 1 : 0);
     return true;
 }
 }  // namespace
 
 extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *surface);
+extern "C" uint64_t native_legacy_surface_width(OSObject *surface);
+extern "C" uint64_t native_legacy_surface_height(OSObject *surface);
+extern "C" uint64_t native_legacy_surface_stride(OSObject *surface);
+extern "C" uint32_t native_legacy_surface_format(OSObject *surface);
+extern "C" uint32_t native_legacy_surface_planes(OSObject *surface);
+
+extern "C" OSObject *native_legacy_default_surface_create(OSObject *root, uint32_t width, uint32_t height)
+{
+    if (!root || !width || !height || width > 16384u || height > 16384u) {
+        return nullptr;
+    }
+    if (!ioSurfaceLookupPrepare() || !gIoSurfaceCreateFn || !gIoSurfaceAllocateFn) {
+        printf("TB710FU GopDisplay: default surface factory unavailable\n");
+        return nullptr;
+    }
+    const uint64_t stride = (uint64_t(width) * 4ull + 127ull) & ~uint64_t(127);
+    const uint64_t bytes = (stride * uint64_t(height) + 16383ull) & ~uint64_t(16383);
+    OSDictionary *properties = OSDictionary::withCapacity(6);
+    if (!properties) return nullptr;
+    const char *keys[6] = {
+        "IOSurfaceWidth", "IOSurfaceHeight", "IOSurfaceBytesPerRow",
+        "IOSurfaceBytesPerElement", "IOSurfacePixelFormat", "IOSurfaceAllocSize"
+    };
+    const uint64_t values[6] = { width, height, stride, 4u, 0x42475241u, bytes };
+    bool valid = true;
+    for (unsigned i = 0; i < 6u && valid; ++i) {
+        OSNumber *number = OSNumber::withNumber(values[i], 64);
+        valid = number && properties->setObject(keys[i], number);
+        if (number) number->release();
+    }
+    OSObject *surface = valid ? gIoSurfaceCreateFn(root, nullptr, properties) : nullptr;
+    properties->release();
+    if (!surface) {
+        printf("TB710FU GopDisplay: default surface create failed %ux%u\n", width, height);
+        return nullptr;
+    }
+    const IOReturn status = gIoSurfaceAllocateFn(surface);
+    IOMemoryDescriptor *memory = native_legacy_surface_descriptor(surface);
+    valid = (status == kIOReturnSuccess) && memory && memory->getLength() >= bytes &&
+            native_legacy_surface_width(surface) == width &&
+            native_legacy_surface_height(surface) == height &&
+            native_legacy_surface_stride(surface) == stride &&
+            native_legacy_surface_format(surface) == 0x42475241u &&
+            native_legacy_surface_planes(surface) == 0u;
+    printf("TB710FU GopDisplay: default surface %p status=0x%x valid=%d %ux%u stride=%llu bytes=%llu\n",
+           surface, status, valid ? 1 : 0, width, height,
+           (unsigned long long)stride, (unsigned long long)bytes);
+    if (!valid) {
+        surface->release();
+        return nullptr;
+    }
+    return surface;
+}
 
 extern "C" IOMemoryDescriptor *tb710fu_lookup_iosurface_descriptor(uint32_t surface_id, void *task)
 {
@@ -698,10 +773,46 @@ SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu_ubwc_ctrl,
     nullptr, 0, ubwcCtrlSysctl, "IU",
     "SM8650 DPU SSPP_UBWC_STATIC_CTRL register value");
 
+int gPromotionMode = 1; // 0=off, 1=balanced(default), 2=saver, 3=reading
+volatile unsigned gPromoDiv = 1u;
+volatile uint64_t gPromoSkipped = 0u;
+uint32_t gPromoLastFlips = 0u;
+uint64_t gPromoLastFlipMach = 0u;
+unsigned gPromoSkipCount = 0u;
+
+int promotionSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    int val = __atomic_load_n(&gPromotionMode, __ATOMIC_RELAXED);
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 3) return EINVAL;
+    __atomic_store_n(&gPromotionMode, val, __ATOMIC_RELAXED);
+    return 0;
+}
+
+int panelHzSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    int val = static_cast<int>(native_legacy_vblank_hz());
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val != 60 && val != 120 && val != 144) return EINVAL;
+    return tb710fu_panel_switch_hz(static_cast<unsigned>(val)) == 0 ? 0 : EIO;
+}
+
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_scanout,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     nullptr, 0, sleepScanoutSysctl, "A",
     "DPU INTF scanout stop/start state across system sleep");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_promotion,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, promotionSysctl, "I",
+    "Adaptive VSync pacing: 0=off, 1=balanced, 2=saver, 3=reading");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_panel_hz,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, panelHzSysctl, "I",
+    "Hardware panel refresh rate switch (60/120/144 Hz)");
 }  // namespace
 
 extern "C" void tb710fu_dpu_ubwc_init(void)
@@ -1477,10 +1588,15 @@ extern "C" bool native_legacy_publish_brightness(IOService *display)
     OSDictionary *parameters = OSDictionary::withCapacity(2);
     if (!parameters) return false;
     const unsigned level = tb710fu_backlight_level_for_percent(static_cast<unsigned>(percent));
+    const unsigned floor_nits = TB710FU_BACKLIGHT_MIN_NITS * 1000u;
+    const unsigned floor_level = tb710fu_backlight_level_for_nits(
+        static_cast<int32_t>(TB710FU_BACKLIGHT_MIN_NITS << 16), TB710FU_BACKLIGHT_MAX_NITS);
     const unsigned ceiling = TB710FU_BACKLIGHT_MAX_NITS * 1000u;
-    const unsigned initial = tb710fu_backlight_milli_nits_for_level(level, TB710FU_BACKLIGHT_MAX_NITS);
-    const bool ok = add_brightness_range(parameters, "brightness", 1u, TB710FU_SY7758_MAX_LEVEL, level) &&
-                    add_brightness_range(parameters, "BrightnessMilliNits", 1u, ceiling, initial) &&
+    unsigned initial = tb710fu_backlight_milli_nits_for_level(level, TB710FU_BACKLIGHT_MAX_NITS);
+    if (initial < floor_nits) initial = floor_nits;
+    const unsigned init_level = level < floor_level ? floor_level : level;
+    const bool ok = add_brightness_range(parameters, "brightness", floor_level, TB710FU_SY7758_MAX_LEVEL, init_level) &&
+                    add_brightness_range(parameters, "BrightnessMilliNits", floor_nits, ceiling, initial) &&
                     display->setProperty("IODisplayParameters", parameters) &&
                     display->setProperty("external", false) &&
                     display->setProperty("backlight-control", true);
@@ -1517,6 +1633,7 @@ void applyWranglerBacklight(thread_call_param_t, thread_call_param_t)
         __atomic_store_n(&gWranglerOffGen, tb710fu_backlight_power_gen(), __ATOMIC_RELEASE);
         __atomic_store_n(&gWranglerOwnsOff, 1u, __ATOMIC_RELEASE);
     }
+    tb710fu_dp_note_power(on ? "wrangler-up" : "wrangler-down");
 }
 
 IOReturn wranglerPowerChanged(void *, void *, UInt32 message, IOService *, void *argument, vm_size_t size)
@@ -1611,12 +1728,15 @@ extern "C" void tb710fu_gop_blank_now(void)
 
 namespace {
 constexpr uint64_t kBlankLockScreenSuppressNs = 12000000000ULL;
+constexpr uint32_t kBlankOffDebounceMs = 400u;
+constexpr uint32_t kExtHotplugBlankGuardMs = 4000u;
 int gBlankPowerMode = -1;
 int gBlankDesired = 1;
 uint32_t gBlankOwnsOff = 0;
 uint32_t gBlankOffGen = 0;
 uint32_t gBlankSuppressedLogged = 0;
 uint64_t gBlankSleepTicks = 0;
+volatile uint64_t gExtHotplugGuardUntil = 0;
 thread_call_t gBlankBacklightCall = nullptr;
 
 bool blankWakeSuppressElapsed()
@@ -1651,17 +1771,26 @@ void applyBlankBacklight(thread_call_param_t, thread_call_param_t)
                 absolutetime_to_nanoseconds(nowTicks - sleepTicks, &elapsedNs);
             }
             if (elapsedNs < kBlankLockScreenSuppressNs) {
-                /* Keep gBlankOwnsOff set so a real wake after the lock-screen
-                 * suppression window still turns the backlight back ON. */
+                /* Keep gBlankOwnsOff set and schedule a deferred re-check right after
+                 * the 12 s suppression window expires so software/caffeinate/hotplug
+                 * wakes never leave the backlight stranded OFF when gBlankDesired stays 1. */
                 if (!__atomic_exchange_n(&gBlankSuppressedLogged, 1u, __ATOMIC_ACQ_REL)) {
                     printf("TB710FU GopDisplay: suppressing lock-screen wake (%llu ms after blank sleep) -> backlight stays OFF\n",
                            (unsigned long long)(elapsedNs / 1000000ULL));
+                }
+                if (gBlankBacklightCall && (tb710fu_ext_display_connected() ||
+                    __atomic_load_n(&gExtHotplugGuardUntil, __ATOMIC_ACQUIRE) > sleepTicks)) {
+                    const uint64_t remMs = (kBlankLockScreenSuppressNs - elapsedNs) / 1000000ULL + 50ULL;
+                    uint64_t deadline = 0;
+                    clock_interval_to_deadline((uint32_t)remMs, kMillisecondScale, &deadline);
+                    thread_call_enter_delayed(gBlankBacklightCall, deadline);
                 }
                 return;
             }
             if (tb710fu_backlight_power(true)) {
                 __atomic_store_n(&gBlankOwnsOff, 0u, __ATOMIC_RELEASE);
                 __atomic_store_n(&gBlankSuppressedLogged, 0u, __ATOMIC_RELEASE);
+                tb710fu_dp_note_power("blank-on");
                 printf("TB710FU GopDisplay: blank wake -> backlight ON\n");
             }
         }
@@ -1670,10 +1799,24 @@ void applyBlankBacklight(thread_call_param_t, thread_call_param_t)
         __atomic_store_n(&gBlankSleepTicks, mach_absolute_time(), __ATOMIC_RELEASE);
         __atomic_store_n(&gBlankSuppressedLogged, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gBlankOwnsOff, 1u, __ATOMIC_RELEASE);
+        tb710fu_dp_note_power("blank-off");
         printf("TB710FU GopDisplay: blank sleep -> backlight OFF\n");
     }
 }
 } // namespace
+
+extern "C" void tb710fu_gop_note_ext_hotplug(void)
+{
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(kExtHotplugBlankGuardMs, kMillisecondScale, &deadline);
+    __atomic_store_n(&gExtHotplugGuardUntil, deadline, __ATOMIC_RELEASE);
+    if (!__atomic_load_n(&gBlankOwnsOff, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&gBlankDesired, 1, __ATOMIC_RELEASE);
+        if (gBlankBacklightCall) {
+            (void)thread_call_cancel(gBlankBacklightCall);
+        }
+    }
+}
 
 extern "C" void native_legacy_blank_power(bool off)
 {
@@ -1687,13 +1830,21 @@ extern "C" void native_legacy_blank_power(bool off)
         }
     }
     if (gBlankPowerMode < 1 || !gBlankBacklightCall) return;
-    // A frame can arrive before the OFF call runs, or during its I2C
-    // transfer. Publish both edges even before the worker owns the blank.
-    // THREAD_CALL_OPTIONS_ONCE re-runs a busy call after the current pass.
+    // A hotplug can deliver a transient blank before the first external swap.
+    // Outside reconfiguration preserve single-display scheduling, including
+    // an ON edge racing the OFF worker's I2C transaction.
+    const uint64_t guard = __atomic_load_n(&gExtHotplugGuardUntil, __ATOMIC_ACQUIRE);
+    if (off && guard && mach_absolute_time() < guard) return;
     const int desired = off ? 0 : 1;
     const bool changed = (__atomic_exchange_n(&gBlankDesired, desired, __ATOMIC_ACQ_REL) != desired);
-    if (changed || (!off && __atomic_load_n(&gBlankOwnsOff, __ATOMIC_ACQUIRE) &&
-                    blankWakeSuppressElapsed())) {
+    if (off && tb710fu_ext_display_connected()) {
+        if (changed) {
+            uint64_t deadline = 0;
+            clock_interval_to_deadline(kBlankOffDebounceMs, kMillisecondScale, &deadline);
+            thread_call_enter_delayed(gBlankBacklightCall, deadline);
+        }
+    } else if (changed || (!off && __atomic_load_n(&gBlankOwnsOff, __ATOMIC_ACQUIRE) &&
+                           blankWakeSuppressElapsed())) {
         thread_call_enter(gBlankBacklightCall);
     }
 }
@@ -1717,7 +1868,10 @@ extern "C" void native_legacy_power_transition(bool on)
         tb710fu_gop_blank_now();
     }
     const bool applied = tb710fu_backlight_power(on);
-    if (applied) lastState = next;
+    if (applied) {
+        lastState = next;
+        tb710fu_dp_note_power(on ? "panel-on" : "panel-off");
+    }
     printf("TB710FU GopDisplay: pm transition -> %s applied=%u\n", on ? "ON" : "OFF", applied ? 1u : 0u);
 }
 
@@ -1973,109 +2127,74 @@ constexpr uint32_t kSleepScanoutConfirmUs = 25000u;
 volatile uint32_t gSleepScanoutStoppedMask;
 volatile uint32_t gSleepScanoutOrigTe[2];
 
-bool sleepStopScanout()
+bool sleepToggleScanout(bool stop)
 {
     volatile uint32_t *ctl = scanoutCtl();
     if (!ctl) {
-        snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport), "stop no-window");
+        snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport), "%s no-win", stop ? "stop" : "res");
         return false;
     }
-    const uint32_t te0 = scanoutWord(ctl, kIntfBlockBase[0] + kIntfTeOffset);
-    const uint32_t te1 = scanoutWord(ctl, kIntfBlockBase[1] + kIntfTeOffset);
-    const uint32_t st0 = scanoutWord(ctl, kIntfBlockBase[0] + kIntfStatusOffset);
-    const uint32_t st1 = scanoutWord(ctl, kIntfBlockBase[1] + kIntfStatusOffset);
-    __atomic_store_n(&gSleepScanoutStoppedMask, 0u, __ATOMIC_RELEASE);
-    if (st0 == 0xffffffffu || st1 == 0xffffffffu) {
-        snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport),
-                 "stop bus-dead te=%08x/%08x st=%08x/%08x", te0, te1, st0, st1);
-        return false;
+    uint32_t mask, te[2];
+    if (stop) {
+        te[0] = scanoutWord(ctl, kIntfBlockBase[0] + kIntfTeOffset);
+        te[1] = scanoutWord(ctl, kIntfBlockBase[1] + kIntfTeOffset);
+        const uint32_t st0 = scanoutWord(ctl, kIntfBlockBase[0] + kIntfStatusOffset);
+        const uint32_t st1 = scanoutWord(ctl, kIntfBlockBase[1] + kIntfStatusOffset);
+        __atomic_store_n(&gSleepScanoutStoppedMask, 0u, __ATOMIC_RELEASE);
+        if (st0 == 0xffffffffu || st1 == 0xffffffffu) {
+            snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport), "stop bus-dead");
+            return false;
+        }
+        mask = (te[0] & 1u) | ((te[1] & 1u) << 1);
+        __atomic_store_n(&gSleepScanoutOrigTe[0], te[0], __ATOMIC_RELEASE);
+        __atomic_store_n(&gSleepScanoutOrigTe[1], te[1], __ATOMIC_RELEASE);
+        if (!mask) {
+            snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport), "stop idle");
+            return true;
+        }
+    } else {
+        mask = __atomic_load_n(&gSleepScanoutStoppedMask, __ATOMIC_ACQUIRE);
+        if (!mask) return true;
+        te[0] = __atomic_load_n(&gSleepScanoutOrigTe[0], __ATOMIC_ACQUIRE);
+        te[1] = __atomic_load_n(&gSleepScanoutOrigTe[1], __ATOMIC_ACQUIRE);
     }
-    const uint32_t mask = (te0 & 1u) | ((te1 & 1u) << 1);
-    __atomic_store_n(&gSleepScanoutOrigTe[0], te0, __ATOMIC_RELEASE);
-    __atomic_store_n(&gSleepScanoutOrigTe[1], te1, __ATOMIC_RELEASE);
-    if (!mask) {
-        snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport),
-                 "stop already-stopped te=%08x/%08x st=%08x/%08x", te0, te1, st0, st1);
-        return true;
-    }
-    if (mask & 1u) ctl[(kIntfBlockBase[0] + kIntfTeOffset) / 4u] = te0 & ~1u;
-    if (mask & 2u) ctl[(kIntfBlockBase[1] + kIntfTeOffset) / 4u] = te1 & ~1u;
-    __asm__ volatile("dsb sy" ::: "memory");
-    for (unsigned ms = 0; ms < kSleepScanoutPollMs; ++ms) {
-        const uint32_t s0 = scanoutWord(ctl, kIntfBlockBase[0] + kIntfStatusOffset);
-        const uint32_t s1 = scanoutWord(ctl, kIntfBlockBase[1] + kIntfStatusOffset);
-        if ((!(mask & 1u) || !(s0 & 1u)) && (!(mask & 2u) || !(s1 & 1u))) break;
-        IODelay(1000);
-    }
-    const uint32_t f0a = scanoutWord(ctl, kIntfFrameCounter[0]);
-    const uint32_t f1a = scanoutWord(ctl, kIntfFrameCounter[1]);
-    IODelay(kSleepScanoutConfirmUs);
-    const uint32_t s0b = scanoutWord(ctl, kIntfBlockBase[0] + kIntfStatusOffset);
-    const uint32_t s1b = scanoutWord(ctl, kIntfBlockBase[1] + kIntfStatusOffset);
-    const uint32_t f0b = scanoutWord(ctl, kIntfFrameCounter[0]);
-    const uint32_t f1b = scanoutWord(ctl, kIntfFrameCounter[1]);
-    const bool still = ((mask & 1u) && ((s0b & 1u) || f0a != f0b)) ||
-                       ((mask & 2u) && ((s1b & 1u) || f1a != f1b));
-    if (still) {
-        if (mask & 1u) ctl[(kIntfBlockBase[0] + kIntfTeOffset) / 4u] = te0;
-        if (mask & 2u) ctl[(kIntfBlockBase[1] + kIntfTeOffset) / 4u] = te1;
-        __asm__ volatile("dsb sy" ::: "memory");
-        snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport),
-                 "stop FAILED mask=%u te=%08x/%08x st=%08x/%08x df=%u/%u",
-                 mask, te0, te1, s0b, s1b, f0b - f0a, f1b - f1a);
-        return false;
-    }
-    __atomic_store_n(&gSleepScanoutStoppedMask, mask, __ATOMIC_RELEASE);
-    snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport),
-             "stopped mask=%u te=%08x/%08x st=%08x/%08x f=%u/%u",
-             mask, te0, te1, s0b, s1b, f0a, f1a);
-    return true;
-}
-
-bool sleepStartScanout()
-{
-    const uint32_t mask = __atomic_load_n(&gSleepScanoutStoppedMask, __ATOMIC_ACQUIRE);
-    if (!mask) return true;
-    volatile uint32_t *ctl = scanoutCtl();
-    if (!ctl) {
-        snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport), "resume no-window mask=%u", mask);
-        return false;
-    }
-    const uint32_t te0 = __atomic_load_n(&gSleepScanoutOrigTe[0], __ATOMIC_ACQUIRE);
-    const uint32_t te1 = __atomic_load_n(&gSleepScanoutOrigTe[1], __ATOMIC_ACQUIRE);
-    bool running = false;
-    uint32_t s0b = 0, s1b = 0, f0a = 0, f1a = 0, f0b = 0, f1b = 0;
-    for (unsigned attempt = 0; attempt < 3u && !running; ++attempt) {
-        if (mask & 1u) ctl[(kIntfBlockBase[0] + kIntfTeOffset) / 4u] = te0;
-        if (mask & 2u) ctl[(kIntfBlockBase[1] + kIntfTeOffset) / 4u] = te1;
+    bool ok = false;
+    uint32_t s[2] = {}, fa[2] = {}, fb[2] = {};
+    const unsigned tries = stop ? 1u : 3u;
+    for (unsigned attempt = 0; attempt < tries && !ok; ++attempt) {
+        for (unsigned i = 0; i < 2u; ++i)
+            if (mask & (1u << i))
+                ctl[(kIntfBlockBase[i] + kIntfTeOffset) / 4u] = stop ? (te[i] & ~1u) : te[i];
         __asm__ volatile("dsb sy" ::: "memory");
         for (unsigned ms = 0; ms < kSleepScanoutPollMs; ++ms) {
-            const uint32_t s0 = scanoutWord(ctl, kIntfBlockBase[0] + kIntfStatusOffset);
-            const uint32_t s1 = scanoutWord(ctl, kIntfBlockBase[1] + kIntfStatusOffset);
-            if ((!(mask & 1u) || (s0 & 1u)) && (!(mask & 2u) || (s1 & 1u))) break;
+            s[0] = scanoutWord(ctl, kIntfBlockBase[0] + kIntfStatusOffset);
+            s[1] = scanoutWord(ctl, kIntfBlockBase[1] + kIntfStatusOffset);
+            const bool done0 = !(mask & 1u) || (stop ? !(s[0] & 1u) : !!(s[0] & 1u));
+            const bool done1 = !(mask & 2u) || (stop ? !(s[1] & 1u) : !!(s[1] & 1u));
+            if (done0 && done1) break;
             IODelay(1000);
         }
-        f0a = scanoutWord(ctl, kIntfFrameCounter[0]);
-        f1a = scanoutWord(ctl, kIntfFrameCounter[1]);
+        fa[0] = scanoutWord(ctl, kIntfFrameCounter[0]);
+        fa[1] = scanoutWord(ctl, kIntfFrameCounter[1]);
         IODelay(kSleepScanoutConfirmUs);
-        s0b = scanoutWord(ctl, kIntfBlockBase[0] + kIntfStatusOffset);
-        s1b = scanoutWord(ctl, kIntfBlockBase[1] + kIntfStatusOffset);
-        f0b = scanoutWord(ctl, kIntfFrameCounter[0]);
-        f1b = scanoutWord(ctl, kIntfFrameCounter[1]);
-        running = (!(mask & 1u) || ((s0b & 1u) && f0b != f0a)) &&
-                  (!(mask & 2u) || ((s1b & 1u) && f1b != f1a));
+        s[0] = scanoutWord(ctl, kIntfBlockBase[0] + kIntfStatusOffset);
+        s[1] = scanoutWord(ctl, kIntfBlockBase[1] + kIntfStatusOffset);
+        fb[0] = scanoutWord(ctl, kIntfFrameCounter[0]);
+        fb[1] = scanoutWord(ctl, kIntfFrameCounter[1]);
+        const bool ok0 = !(mask & 1u) || (stop ? (!(s[0] & 1u) && fa[0] == fb[0]) : ((s[0] & 1u) && fb[0] != fa[0]));
+        const bool ok1 = !(mask & 2u) || (stop ? (!(s[1] & 1u) && fa[1] == fb[1]) : ((s[1] & 1u) && fb[1] != fa[1]));
+        ok = ok0 && ok1;
     }
-    if (!running) {
-        snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport),
-                 "resume FAILED mask=%u te=%08x/%08x st=%08x/%08x df=%u/%u",
-                 mask, te0, te1, s0b, s1b, f0b - f0a, f1b - f1a);
-        return false;
+    if (!ok && stop) {
+        for (unsigned i = 0; i < 2u; ++i)
+            if (mask & (1u << i)) ctl[(kIntfBlockBase[i] + kIntfTeOffset) / 4u] = te[i];
+        __asm__ volatile("dsb sy" ::: "memory");
     }
-    __atomic_store_n(&gSleepScanoutStoppedMask, 0u, __ATOMIC_RELEASE);
+    if (ok) __atomic_store_n(&gSleepScanoutStoppedMask, stop ? mask : 0u, __ATOMIC_RELEASE);
     snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport),
-             "resumed mask=%u te=%08x/%08x st=%08x/%08x f=%u/%u",
-             mask, te0, te1, s0b, s1b, f0b, f1b);
-    return true;
+             "%s %s m=%u st=%x/%x df=%u/%u",
+             stop ? "stop" : "res", ok ? "ok" : "FAIL", mask, s[0], s[1], fb[0] - fa[0], fb[1] - fa[1]);
+    return ok;
 }
 } // namespace
 
@@ -2476,31 +2595,48 @@ static IOLock *tb710fuPanelLock()
     return lock;
 }
 
-static volatile uint32_t gSleepPanelOff = 0u;
+
+static unsigned dsiSendShortDcsRetry(uint8_t cmd)
+{
+    unsigned rc = 0;
+    for (unsigned attempt = 0; attempt < 3u && rc != 1u; ++attempt) {
+        if (attempt) IOSleep(2);
+        rc = dsiSendShortDcsPair(cmd);
+    }
+    return rc;
+}
 
 extern "C" void tb710fu_gop_sleep_suspend(void)
 {
     IOLock *lock = tb710fuPanelLock();
     if (!lock) return;
     IOLockLock(lock);
-    if (__atomic_exchange_n(&gSleepPanelOff, 1u, __ATOMIC_ACQ_REL) != 0u) {
-        IOLockUnlock(lock);
-        return;
+    if (!gPanelPower.sleeping) {
+        gPanelPower.sleeping = gPanelPower.pendingOn = true;
+        tb710fu_vblank_switch_quiet(true);
+        const unsigned rc = dsiSendShortDcsRetry(0x28u);
+        const bool stopped = rc == 1u && (__atomic_load_n(&gSleepScanoutStoppedMask, __ATOMIC_ACQUIRE) != 0u ||
+                                           sleepToggleScanout(true));
+        snprintf(gSleepSuspendReport, sizeof(gSleepSuspendReport),
+                 "sus dcs28=%u sc=%u (%s)", rc, stopped ? 1u : 0u, gSleepScanoutReport);
     }
-    gPanelPower.sleeping = gPanelPower.pendingOn = true;
-    tb710fu_vblank_switch_quiet(true);
-    unsigned rc = dsiSendShortDcsPair(0x28u);
-    for (unsigned attempt = 0; attempt < 2u && rc != 1u; ++attempt) {
-        IOSleep(2);
-        rc = dsiSendShortDcsPair(0x28u);
-    }
-    const bool stopped = sleepStopScanout();
-    char detail[160];
-    snprintf(detail, sizeof(detail), "%s", gSleepScanoutReport);
-    snprintf(gSleepSuspendReport, sizeof(gSleepSuspendReport),
-             "suspend dcs28_rc=%u scanout=%u %s", rc, stopped ? 1u : 0u, detail);
-    printf("TB710FU GopDisplay: sleep dcs28 rc=%u scanout=%u (%s)\n", rc, stopped ? 1u : 0u, detail);
     IOLockUnlock(lock);
+}
+
+static void resumePanelLocked()
+{
+    // Cancellation may have just one notification. Retry once after DCS
+    // Display On, even when it succeeded but a frame counter stayed stuck.
+    for (unsigned attempt = 0; attempt < 2u && gPanelPower.pendingOn; ++attempt) {
+        if (attempt) IOSleep(10);
+        const unsigned rc = gPanelPower.resume(dsiSendShortDcsPair,
+                                                tb710fu_vblank_switch_quiet, [] { return sleepToggleScanout(false); });
+        char detail[144];
+        snprintf(detail, sizeof(detail), "%s", gSleepScanoutReport);
+        snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport),
+                 "resume dcs29_rc=%u scanout=%u %s", rc, __atomic_load_n(&gSleepScanoutStoppedMask, __ATOMIC_ACQUIRE) ? 0u : 1u, detail);
+        printf("TB710FU GopDisplay: %s\n", gSleepScanoutReport);
+    }
 }
 
 extern "C" void tb710fu_gop_sleep_resume(void)
@@ -2508,27 +2644,21 @@ extern "C" void tb710fu_gop_sleep_resume(void)
     IOLock *lock = tb710fuPanelLock();
     if (!lock) return;
     IOLockLock(lock);
-    if (__atomic_exchange_n(&gSleepPanelOff, 0u, __ATOMIC_ACQ_REL) == 0u) {
-        IOLockUnlock(lock);
-        return;
-    }
-    if (!gPanelPower.sleeping) tb710fu_vblank_switch_quiet(true);
-    const bool started = sleepStartScanout();
-    unsigned rc = 0;
-    for (unsigned attempt = 0; attempt < 3u && rc != 1u; ++attempt) {
-        rc = dsiSendShortDcsPair(0x29u);
-        if (rc != 1u) IOSleep(2);
-    }
-    gPanelPower.pendingOn = rc != 1u;
-    gPanelPower.sleeping = false;
-    tb710fu_vblank_switch_quiet(false);
-    char detail[160];
-    snprintf(detail, sizeof(detail), "%s", gSleepScanoutReport);
-    snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport),
-             "resume dcs29_rc=%u scanout=%u %s", rc, started ? 1u : 0u, detail);
-    printf("TB710FU GopDisplay: resume dcs29 rc=%u scanout=%u (%s)\n", rc, started ? 1u : 0u, detail);
-    if (rc != 1u) __atomic_store_n(&gSleepPanelOff, 1u, __ATOMIC_RELAXED);
+    resumePanelLocked();
     IOLockUnlock(lock);
+}
+
+// A previous Display On or scanout start failed and no further PM
+// notification is guaranteed. Only a fresh physical press may retry here.
+extern "C" bool tb710fu_gop_retry_on_power(void)
+{
+    IOLock *lock = tb710fuPanelLock();
+    if (!lock) return false;
+    IOLockLock(lock);
+    const bool retry = gPanelPower.needsWakeRetry();
+    if (retry) resumePanelLocked();
+    IOLockUnlock(lock);
+    return retry;
 }
 
 /* Lenovo TB710FU NT36532 HFP-DFPS (verified in stock msm_drm.ko
@@ -2700,6 +2830,8 @@ namespace {
 constexpr uint32_t kVblankIntid = 32u + 83u;
 /* Left interface vblank, bit 27 of the interrupt status/enable pair. */
 constexpr uint32_t kVblankBit = 1u << 27;
+/* External INTF_0 shares TOP0 but has independent underrun and vsync bits. */
+Tb710fuDpIrq gExtIrq;
 /* The three interrupt words, relative to kScanoutCtlBase (0x0ae01000). caihong's 0x1010/0x1014/
  * 0x1018 are the same registers seen from 0x0ae00000. */
 constexpr uint32_t kVblankEnable = 0x10u;
@@ -2724,46 +2856,87 @@ volatile bool gVblankActive;
 volatile bool gVblankSwitchQuiet;
 volatile uint32_t *gVblankRegs;
 
+typedef void (*Tb710fuExtVblankCb)(uint64_t absTime, uint64_t contTime, void *ctx);
+Tb710fuExtVblankCb gExtVblankCb;
+void *gExtVblankCtx;
+volatile bool gExtVblankActive;
+volatile bool gVblankRegLock;
+
+static inline bool vblankLockIrq(void)
+{
+    const bool prev = ml_set_interrupts_enabled(false);
+    while (__atomic_test_and_set(&gVblankRegLock, __ATOMIC_ACQUIRE)) {
+        __asm__ volatile("yield" ::: "memory");
+    }
+    return prev;
+}
+
+static inline void vblankUnlockIrq(bool prev)
+{
+    __atomic_clear(&gVblankRegLock, __ATOMIC_RELEASE);
+    ml_set_interrupts_enabled(prev);
+}
+
 void vblankIrq(void *)
 {
     volatile uint32_t *regs = gVblankRegs;
-    if (!regs || !gVblankActive) return;
+    if (!regs) return;
+    // Serialize status -> W1C with stop/start so an old edge cannot land in
+    // the next stream. No timers, callbacks or sleeping locks in this section.
+    const bool irqPrev = vblankLockIrq();
+    const bool intOn = gVblankActive;
+    const bool extOn = __atomic_load_n(&gExtVblankActive, __ATOMIC_ACQUIRE);
+    if (!intOn && !extOn) { vblankUnlockIrq(irqPrev); return; }
     const uint32_t enabled = regs[kVblankEnable / 4u];
-    if (!(regs[kVblankStatus / 4u] & enabled & kVblankBit)) {
+    const uint32_t status = regs[kVblankStatus / 4u];
+    const uint32_t ext = extOn ? gExtIrq.service(enabled, status) : 0u;
+    const uint32_t fired = ext | (intOn ? status & enabled & kVblankBit : 0u);
+    const uint64_t edge = (fired & (kVblankBit | Tb710fuDpIrq::vsync)) ? mach_absolute_time() : 0;
+    if (fired) {
+        regs[kVblankClear / 4u] = fired;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    vblankUnlockIrq(irqPrev);
+    if (!fired) {
         if (__atomic_load_n(&gVblankSwitchQuiet, __ATOMIC_ACQUIRE)) return;
-        /* Not ours. Leave the status bit alone: acknowledging an interrupt this driver does not own
-         * would clear a peer's condition. Give up only once the line has been held by someone else
-         * for long enough that it cannot be a transient between our own vblanks. */
         const uint32_t foreign = gVblankForeign + 1u;
         gVblankForeign = foreign;
         if (foreign >= kForeignLimit) {
             gVblankFailed = 1;
             gVblankActive = false;
+            __atomic_store_n(&gExtVblankActive, false, __ATOMIC_RELEASE);
             armcpu_spi_mask(kVblankIntid, true);
         }
         return;
     }
     gVblankForeign = 0;
-    const uint32_t count = gVblankCount + 1u;
-    gVblankCount = count;
-    const uint64_t edge = mach_absolute_time();
-    const uint64_t last = __atomic_exchange_n(&gPhysicalEdge, edge, __ATOMIC_RELAXED);
-    if (last) __atomic_store_n(&gPhysicalPeriod, edge - last, __ATOMIC_RELEASE);
-    const uint32_t nomHz = __atomic_load_n(&gScanoutNominalHz, __ATOMIC_RELAXED);
-    if (nomHz != 60u || (count & 1u) == 0u) {
-        const uint64_t now = edge;
-        const uint64_t previous = __atomic_load_n(&gVblankLast, __ATOMIC_RELAXED);
-        if (previous) gVblankInterval = now - previous;
-        __atomic_store_n(&gVblankLast, now, __ATOMIC_RELAXED);
+    if (fired & kVblankBit) {
+        const uint32_t count = gVblankCount + 1u;
+        gVblankCount = count;
+        const uint64_t last = __atomic_exchange_n(&gPhysicalEdge, edge, __ATOMIC_RELAXED);
+        if (last) __atomic_store_n(&gPhysicalPeriod, edge - last, __ATOMIC_RELEASE);
+        const uint32_t nomHz = __atomic_load_n(&gScanoutNominalHz, __ATOMIC_RELAXED);
+        if (nomHz != 60u || (count & 1u) == 0u) {
+            const uint64_t now = edge;
+            const uint64_t previous = __atomic_load_n(&gVblankLast, __ATOMIC_RELAXED);
+            if (previous) gVblankInterval = now - previous;
+            __atomic_store_n(&gVblankLast, now, __ATOMIC_RELAXED);
+        }
     }
-    regs[kVblankClear / 4u] = kVblankBit;
-    __asm__ volatile("dsb sy" ::: "memory");
+    if (ext & Tb710fuDpIrq::vsync) {
+        Tb710fuExtVblankCb cb = __atomic_load_n(&gExtVblankCb, __ATOMIC_ACQUIRE);
+        if (cb) {
+            void *ctx = __atomic_load_n(&gExtVblankCtx, __ATOMIC_ACQUIRE);
+            cb(edge, mach_continuous_time(), ctx);
+        }
+    }
 }
 
 void vblankSetLocked(bool on)
 {
     volatile uint32_t *regs = gVblankRegs;
     if (!regs || gVblankActive == on) return;
+    const bool irqPrev = vblankLockIrq();
     const uint32_t mask = regs[kVblankEnable / 4u];
     if (!on) regs[kVblankEnable / 4u] = mask & ~kVblankBit;
     regs[kVblankClear / 4u] = kVblankBit;
@@ -2774,8 +2947,57 @@ void vblankSetLocked(bool on)
         __asm__ volatile("dsb sy" ::: "memory");
     }
     gVblankActive = on;
+    vblankUnlockIrq(irqPrev);
 }
 }  // namespace
+
+extern "C" void tb710fu_ext_vblank_register(void (*cb)(uint64_t, uint64_t, void *), void *ctx)
+{
+    __atomic_store_n(&gExtVblankCtx, ctx, __ATOMIC_RELEASE);
+    __atomic_store_n(&gExtVblankCb, cb, __ATOMIC_RELEASE);
+}
+
+extern "C" void tb710fu_ext_vblank_enable(bool on)
+{
+    if (!gVblankRegistered || gVblankFailed) {
+        __atomic_store_n(&gExtVblankActive, false, __ATOMIC_RELEASE);
+        return;
+    }
+    volatile uint32_t *regs = gVblankRegs;
+    if (!regs) return;
+    const bool irqPrev = vblankLockIrq();
+    const uint32_t mask = regs[kVblankEnable / 4u];
+    constexpr uint32_t bits = Tb710fuDpIrq::mask;
+    if (on && !gVblankFailed) {
+        // A warm wake can re-arm the same stream. Never discard a pending
+        // underrun on an already enabled line.
+        const uint32_t stale = __atomic_load_n(&gExtVblankActive, __ATOMIC_ACQUIRE) ? bits & ~mask : bits;
+        if (stale) {
+            regs[kVblankClear / 4u] = stale;
+            __asm__ volatile("dsb sy" ::: "memory");
+        }
+        __atomic_store_n(&gExtVblankActive, true, __ATOMIC_RELEASE);
+        regs[kVblankEnable / 4u] = mask | bits;
+    } else {
+        __atomic_store_n(&gExtVblankActive, false, __ATOMIC_RELEASE);
+        regs[kVblankEnable / 4u] = mask & ~bits;
+        regs[kVblankClear / 4u] = bits;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    vblankUnlockIrq(irqPrev);
+}
+
+extern "C" uint32_t tb710fu_ext_vblank_count(void)
+{
+    return __atomic_load_n(&gExtIrq.blanks, __ATOMIC_ACQUIRE);
+}
+
+extern "C" uint32_t tb710fu_ext_underruns(bool *armed)
+{
+    if (armed) *armed = __atomic_load_n(&gExtVblankActive, __ATOMIC_ACQUIRE) &&
+                        !__atomic_load_n(&gVblankSwitchQuiet, __ATOMIC_ACQUIRE) && !gVblankFailed;
+    return __atomic_load_n(&gExtIrq.underruns, __ATOMIC_ACQUIRE);
+}
 
 static void tb710fu_vblank_switch_quiet(bool quiet)
 {
@@ -3163,6 +3385,10 @@ extern "C" void tb710fu_gop_display_report(void)
     /* What the panel and the controller actually latch, next to what the driver reported above. */
     native_legacy_report_vblank();
     native_legacy_report_panel_timing();
+    printf("TB710FU GopDisplay: promo mode=%d div=%u skip=%llu\n",
+           __atomic_load_n(&gPromotionMode, __ATOMIC_RELAXED),
+           __atomic_load_n(&gPromoDiv, __ATOMIC_RELAXED),
+           (unsigned long long)__atomic_load_n(&gPromoSkipped, __ATOMIC_RELAXED));
     printf("TB710FU GopDisplay: api_power off=%llu on=%llu skipped=%llu failed=%llu\n",
            (unsigned long long)__atomic_load_n(&gApiPowerOff, __ATOMIC_RELAXED),
            (unsigned long long)__atomic_load_n(&gApiPowerOn, __ATOMIC_RELAXED),
@@ -3324,7 +3550,46 @@ extern "C" void native_legacy_vsync_notify(void *display, uint64_t timestamp, ui
         printf("TB710FU GopDisplay: vsync sender live (fixture %llx + slide %llx)\n",
                (unsigned long long)kLegacySwapNotifyDispatchFixture, (unsigned long long)gIoavSlide);
     }
-    send(display, timestamp, continuousTime, interval);
+    unsigned div = 1u;
+    const int promo = __atomic_load_n(&gPromotionMode, __ATOMIC_RELAXED);
+    if (promo > 0 && !tb710fu_backlight_is_off()) {
+        const uint64_t now = mach_absolute_time();
+        const uint32_t flips = native_legacy_swapstat[9] + static_cast<uint32_t>(gFrames);
+        if (flips != gPromoLastFlips) {
+            gPromoLastFlips = flips;
+            gPromoLastFlipMach = now;
+        }
+        uint64_t touchIdleNs = 10000000000ull;
+        const uint64_t lastTouch = tb710fu_touch_last_mach();
+        if (lastTouch && now >= lastTouch) {
+            absolutetime_to_nanoseconds(now - lastTouch, &touchIdleNs);
+        }
+        const uint64_t holdNs = (promo == 1) ? 1500000000ull : ((promo == 2) ? 800000000ull : 600000000ull);
+        if (touchIdleNs >= holdNs) {
+            uint64_t flipIdleNs = 10000000000ull;
+            if (gPromoLastFlipMach && now >= gPromoLastFlipMach) {
+                absolutetime_to_nanoseconds(now - gPromoLastFlipMach, &flipIdleNs);
+            }
+            if (flipIdleNs < 350000000ull) {
+                // Active video/animation without touch: halve VSync rate (144->72 or 120->60 Hz).
+                div = 2u;
+            } else {
+                // Static desktop/reading: step down to 24-36 Hz.
+                div = (promo == 1) ? 4u : ((promo == 2) ? 5u : 6u);
+            }
+        }
+    }
+    __atomic_store_n(&gPromoDiv, div, __ATOMIC_RELAXED);
+    if (div > 1u) {
+        if (++gPromoSkipCount < div) {
+            gPromoSkipped = gPromoSkipped + 1u;
+            return;
+        }
+        gPromoSkipCount = 0u;
+    } else {
+        gPromoSkipCount = 0u;
+    }
+    send(display, timestamp, continuousTime, interval * div);
     gVsyncDelivered = gVsyncDelivered + 1;
 }
 
@@ -3419,23 +3684,26 @@ extern "C" IOReturn native_legacy_relbufinfo_notify_dispatch(void *display, uint
     return rc;
 }
 
+extern "C" bool native_legacy_parent_hotplug_notify(void *display, uint64_t state);
+
 extern "C" void native_legacy_hotplug_notify(void *display, uint64_t state)
 {
-    /* The family's hotPlug_notify is non-virtual and has no adopted vtable slot;
-     * this backend publishes the state directly instead. What the panel
-     * connection carries is one word - the gated setter
-     * (__ZN25IOMobileFramebufferLegacy23set_hotPlug_state_gatedEj, 26C5035r)
-     * stores state at instance +0x2380 and get_digital_out_state_gated() reads
-     * it back for the user client - so writing it here keeps the connected
-     * answer WindowServer reads at boot. Only the workloop notification push
-     * that hotPlug_notify's runAction performs is still missing. */
+    /* Call the real 26C5035r IOMobileFramebufferLegacy::hotPlug_notify(uint64_t)
+     * at vtable slot 382 (0xfffffe000ac2e954) whenever the family's fCommandGate
+     * at instance +0x2108 is live. */
     gHotplugSends = gHotplugSends + 1;
-    if (display) {
-        uint32_t value = (uint32_t)state;
-        memcpy((unsigned char *)display + kLegacyHotPlugState, &value, sizeof(value));
+    if (!display) return;
+    uintptr_t gate = 0;
+    memcpy(&gate, (const unsigned char *)display + kLegacyNotifyObjectOffset, sizeof(gate));
+    if (gate && native_legacy_parent_hotplug_notify(display, state)) {
+        printf("TB710FU GopDisplay: hotplug state %llu delivered via live slot 382\n",
+               (unsigned long long)state);
+        return;
     }
-    printf("TB710FU GopDisplay: hotplug state %llu published to the family\n",
-           (unsigned long long)state);
+    uint32_t value = (uint32_t)state;
+    memcpy((unsigned char *)display + kLegacyHotPlugState, &value, sizeof(value));
+    printf("TB710FU GopDisplay: hotplug state %llu published to +0x2380 (gate=%p)\n",
+           (unsigned long long)state, (void *)gate);
 }
 
 extern "C" OSObject *native_legacy_ioav_timing(const void *data, uint32_t standardType, uint32_t timingStandard)

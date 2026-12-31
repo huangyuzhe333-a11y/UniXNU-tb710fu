@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "../package/Tb710fuPowerPolicy.h"
 #include <cassert>
+#include <initializer_list>
 
 static void gpuVoteLimits() {
     using namespace TbPower;
@@ -48,6 +49,33 @@ int main() {
         assert(sample.read(151, 25, mhz, pct, dc) && mhz == 4095 && pct == 100 && dc == 1499);
         sample.publish(152, 1, 101, 550, true);
         assert(!sample.read(153, 25, mhz, pct, dc));
+        sample.publish(160, 422, 1, 631, true, true);
+        assert(sample.read(163, 32, mhz, pct, dc) && mhz == 422 && pct == 1 && dc == 631);
+        assert(!sample.sparseAfter(0, 161, 32) && !sample.sparseAfter(160, 161, 32));
+        assert(!sample.sparseAfter(130, 159, 32) && !sample.sparseAfter(130, 193, 32));
+        assert(sample.sparseAfter(130, 192, 32));
+        sample.publish(161, 422, 1, 631, false, true);
+        assert(!sample.sparseAfter(130, 162, 32));
+        sample.publish(163, 422, 1, 631, true);
+        assert(!sample.sparseAfter(130, 163, 32));
+    }
+    {
+        CpuQuiet quiet{};
+        for (int i = 0; i < 62; ++i) quiet.observe(16000000, true);
+        assert(quiet.waitMs(Balanced, false, true, false) == 16);
+        quiet.observe(8000000, true);
+        assert(quiet.waitMs(Balanced, false, true, false) == 24);
+        assert(quiet.waitMs(Saver, false, true, false) == 32);
+        assert(quiet.waitMs(Performance, false, true, false) == 24);
+        assert(quiet.waitMs(Saver, false, true, true) == 6);
+        assert(quiet.waitMs(Balanced, false, false, false) == 16);
+        assert(quiet.waitMs(Saver, true, false, true) == 250);
+        assert(quiet.waitMs(Balanced, true, true, false) == 1000);
+        quiet.observe(UINT64_MAX, true);
+        assert(quiet.waitMs(Saver, false, true, false) == 16);
+        quiet.observe(1000000, true);
+        quiet.observe(30000000, false);
+        assert(quiet.quietNs == 0);
     }
     assert(!valid(-1) && valid(0) && valid(1) && valid(2) && !valid(3));
     const auto &low = policies[Saver], &normal = policies[Balanced], &high = policies[Performance];
@@ -57,21 +85,56 @@ int main() {
         assert(normal.cpuFloorKHz[i] <= high.cpuFloorKHz[i]);
     }
     assert(low.interactionMs < normal.interactionMs && normal.interactionMs < high.interactionMs);
-    assert(low.idleGpuMs == 40 && normal.idleGpuMs == 16 && high.idleGpuMs == 24);
+    assert(low.idleGpuMs == 80 && normal.idleGpuMs == 48 && high.idleGpuMs == 48);
+    for (int mode = Balanced; mode <= Performance; ++mode) {
+        for (uint64_t age = 0; age < 48000000ull; age += 31337u) {
+            unsigned delay = gpuIdleWaitMs(mode, age);
+            assert(delay >= 16u && delay <= policies[mode].idleGpuMs);
+            assert(age + delay * 1000000ull <= (mode == Saver ? 80000000ull : 64000000ull));
+        }
+    }
+    assert(gpuIdleWaitMs(Saver, 47999999) == 32);
+    assert(gpuIdleWaitMs(Saver, UINT64_MAX) == 1);
+    assert(gpuIdleWaitMs(Balanced, 63999999) == 1);
     assert(low.gpuFloor < normal.gpuFloor && normal.gpuFloor <= high.gpuFloor);
     assert(low.l3FloorKHz < normal.l3FloorKHz && normal.l3FloorKHz < high.l3FloorKHz);
     const auto automatic = gpuTiming(Balanced, true, true, false);
     const auto saving = gpuTiming(Saver, true, true, false);
     const auto fast = gpuTiming(Performance, true, true, false);
 
-    // Dynamic SM8650Q-AB MPIDR -> EPSS domain mapping across both 8 GB and 12 GB binnings.
-    const uint32_t mpidr8gb[6] = {0x000, 0x300, 0x400, 0x500, 0x600, 0x700};
-    const int expect8gb[6] = {0, 3, 3, 1, 1, 2};
-    for (unsigned i = 0; i < 6; ++i) assert(sm8650DomainForMpidr(mpidr8gb[i]) == expect8gb[i]);
-    const uint32_t mpidr12gb[6] = {0x000, 0x200, 0x300, 0x400, 0x600, 0x700};
-    const int expect12gb[6] = {0, 3, 3, 3, 1, 2};
-    for (unsigned i = 0; i < 6; ++i) assert(sm8650DomainForMpidr(mpidr12gb[i]) == expect12gb[i]);
+    // Dynamic SM8650Q-AB MPIDR -> EPSS domain mapping for two fuse maps. RAM size does not determine the mask.
+    const uint32_t mpidrOwner12gb[6] = {0x000, 0x300, 0x400, 0x500, 0x600, 0x700};
+    const int expectOwner12gb[6] = {0, 3, 3, 1, 1, 2};
+    for (unsigned i = 0; i < 6; ++i) assert(sm8650DomainForMpidr(mpidrOwner12gb[i]) == expectOwner12gb[i]);
+    const uint32_t mpidrOther[6] = {0x000, 0x200, 0x300, 0x400, 0x600, 0x700};
+    const int expectOther[6] = {0, 3, 3, 3, 1, 2};
+    for (unsigned i = 0; i < 6; ++i) assert(sm8650DomainForMpidr(mpidrOther[i]) == expectOther[i]);
     assert(sm8650DomainForMpidr(0x100) == 0 && sm8650DomainForMpidr(0x800) == -1);
+
+    OwnerCpuMap owner{};
+    for (unsigned i = 0; i < 6; ++i) {
+        assert(owner.ids[i] == mpidrOwner12gb[i]);
+        assert(!owner.complete());
+        owner.observe(i, mpidrOwner12gb[(i + 1) % 6]);
+    }
+    assert(owner.complete() && sm8650DomainForMpidr(owner.ids[4]) == 2);
+    owner.observe(0, 0x300);
+    assert(!owner.complete());
+    OwnerCpuMap bad{};
+    for (unsigned i = 0; i < 6; ++i) bad.observe(i, mpidrOther[i]);
+    assert(!bad.complete());
+    for (uint32_t extra : {0x100u, 0x200u, 0x301u, 0x800u, 0xffffffffu}) {
+        OwnerCpuMap invalid{};
+        invalid.observe(1, extra);
+        assert(invalid.invalid && !invalid.complete());
+    }
+    OwnerCpuMap repeated{};
+    repeated.observe(0, 0);
+    repeated.observe(1, 0);
+    assert(repeated.invalid);
+    OwnerCpuMap overflow{};
+    overflow.observe(6, 0x700);
+    assert(overflow.invalid);
 
     // Power-mode-aware thermal policies preserve strict Saver < Balanced < Performance
     // soft/cool/resume ordering with 935 C hard-cool on Saver/Balanced and 940 C on Performance.
@@ -163,6 +226,22 @@ int main() {
     };
     assert(!edge(0, 300) && !edge(3, 249) && !edge(3, 720));
     assert(edge(3, 719) == normal.cpuFloorKHz[3]);
+    // Keep all lit-panel holds and background demand at or above 4%.
+    for (unsigned d = 0; d < 4; ++d) {
+        for (unsigned ticks = 0; ticks <= 16; ++ticks) {
+            const CpuDomainActivity sample = {ticks};
+            for (unsigned mask = 0; mask < 4; ++mask) {
+                const bool off = mask & 1, fast = mask & 2;
+                const bool hold = d && ticks < (fast ? 16u : 6u);
+                assert(sample.holdFloor(d, 39, off, fast) == (hold && !off && d != 1));
+                assert(sample.holdFloor(d, 40, off, fast) == hold);
+                for (int m = Balanced; m <= Performance; ++m) {
+                    const unsigned normalHold = fast ? (m == Performance ? 12u : 4u) : 3u;
+                    assert(cpuDownHold(m, off, fast, d == 1) == (off ? 1u : (d == 1 ? 2u : normalHold)));
+                }
+            }
+        }
+    }
     CpuPeerThermal thermal = {};
     assert(!thermal.ready(10, 128));
     thermal.update(10, true, true, false);
