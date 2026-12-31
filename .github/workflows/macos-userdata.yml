@@ -58,7 +58,7 @@ defaults:
 jobs:
   boot-shims:
     if: ${{ inputs.include_iris_firmware || (!inputs.build_data_seed && !inputs.build_root_image && !inputs.build_gpu_addon) }}
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
