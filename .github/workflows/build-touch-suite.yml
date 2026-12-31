@@ -1,8 +1,9 @@
-name: TB710FU Build Userspace Touch Suite (V22)
+name: TB710FU Build Userspace Suite (V24)
 
 on:
   push:
     branches:
+      - "build-v24-*"
       - "build-full-v22-*"
       - "build-v21-tb710fu-20261227"
   workflow_dispatch:
@@ -25,7 +26,7 @@ jobs:
       matrix:
         runner: [macos-26-intel]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -55,12 +56,15 @@ jobs:
           echo "SDK=$SDK"
           ls -l "$DEV_DIR/Toolchains/XcodeDefault.xctoolchain/usr/bin/appintentsmetadataprocessor"
 
-      - name: Build OPDTouchControl, OPDUnlock, tb710fu-power-mode and OPDPenBridge (arm64)
+      - name: Build full V24 userspace suite (touch, pen, power, sleepd, audio-idle, WiFiRegion, dp-mode, field)
         env:
           OPD_CODESIGN_ID: "-"
         run: |
           set -euo pipefail
           DEV_DIR="${{ steps.xcode.outputs.dev_dir }}"
+          SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          HOST_ARCH="$(uname -m)"
+
           python3 - "$DEV_DIR" <<'PY'
           import pathlib, sys
           dev_dir = sys.argv[1]
@@ -77,11 +81,21 @@ jobs:
           PY
 
           WORK=".work/touch-suite-out"
-          PKG="$WORK/tb710fu-touch-suite-V22"
+          PKG="$WORK/tb710fu-userspace-suite-V24"
           rm -rf "$WORK"
-          mkdir -p "$PKG/OPDTouchControl" "$PKG/OPDUnlock" "$PKG/power-mode" "$PKG/OPDPenBridge" "$PKG/sensors"
+          mkdir -p \
+            "$PKG/OPDTouchControl" \
+            "$PKG/OPDUnlock" \
+            "$PKG/power-mode" \
+            "$PKG/OPDPenBridge" \
+            "$PKG/sleepd" \
+            "$PKG/audio-idle" \
+            "$PKG/WiFiRegion" \
+            "$PKG/dp-mode" \
+            "$PKG/field" \
+            "$PKG/sensors"
 
-          echo "=== [1/5] Building OPDTouchControl.app (+ ControlWidget.appex) ==="
+          echo "=== [1/10] Building OPDTouchControl.app (+ ControlWidget.appex) ==="
           bash tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh "$WORK/build-touch"
           ditto "$WORK/build-touch/OPDTouchControl.app" "$PKG/OPDTouchControl/OPDTouchControl.app"
           cp tools/tb710fu-touch-suite/OPDTouchControl/install.sh "$PKG/OPDTouchControl/install.sh"
@@ -91,7 +105,7 @@ jobs:
           test -s "$PKG/OPDTouchControl/OPDTouchControl.app/Contents/PlugIns/OPDTouchControlWidget.appex/Contents/Resources/Metadata.appintents/extract.actionsdata"
           codesign --verify --deep --strict "$PKG/OPDTouchControl/OPDTouchControl.app"
 
-          echo "=== [2/5] Building OPDUnlock (Bundle + opd-unlockd + opd-unlock-ctl) ==="
+          echo "=== [2/10] Building OPDUnlock (Bundle + opd-unlockd + opd-unlock-ctl) ==="
           bash tools/tb710fu-touch-suite/OPDUnlock/build_and_install.sh "$WORK/build-unlock"
           ditto "$WORK/build-unlock/OPDUnlockPlugin.bundle" "$PKG/OPDUnlock/OPDUnlockPlugin.bundle"
           install -m 755 "$WORK/build-unlock/opd-unlockd" "$PKG/OPDUnlock/opd-unlockd"
@@ -107,8 +121,7 @@ jobs:
           codesign --verify --strict "$PKG/OPDUnlock/opd-unlockd"
           codesign --verify --strict "$PKG/OPDUnlock/opd-unlock-ctl"
 
-          echo "=== [3/5] Building tb710fu-power-mode ==="
-          SDK="$(xcrun --sdk macosx --show-sdk-path)"
+          echo "=== [3/10] Building tb710fu-power-mode ==="
           xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" \
             -Wall -Wextra -Werror -O2 -fblocks \
             -framework IOKit -framework CoreFoundation \
@@ -121,14 +134,117 @@ jobs:
           chmod 644 "$PKG/power-mode/com.tb710fu.power-mode.plist"
           plutil -lint "$PKG/power-mode/com.tb710fu.power-mode.plist"
 
-          echo "=== [4/5] Building OPDPenBridge.app (optional stylus bridge) ==="
+          echo "=== [4/10] Building OPDPenBridge.app (stylus bridge) ==="
           bash tools/tb710fu-touch-suite/OPDPenBridge/build_and_install.sh
           ditto "out/OPDPenBridge.app" "$PKG/OPDPenBridge/OPDPenBridge.app"
           cp tools/tb710fu-touch-suite/OPDPenBridge/org.unixnu.opd-pen-bridge.plist "$PKG/OPDPenBridge/org.unixnu.opd-pen-bridge.plist"
           chmod 644 "$PKG/OPDPenBridge/org.unixnu.opd-pen-bridge.plist"
           codesign --verify --deep --strict "$PKG/OPDPenBridge/OPDPenBridge.app"
 
-          echo "=== [5/5] Verifying arm64 slices, sensors.pack & creating archive ==="
+          echo "=== [5/10] Building tb710fu-sleepd (Doze screen-off freezer & deep-sleep daemon) ==="
+          xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" \
+            -Wall -Wextra -Werror -O2 \
+            -framework CoreFoundation -framework IOKit \
+            tools/tb710fu-sleepd/tb710fu-sleepd.c \
+            -o "$PKG/sleepd/tb710fu-sleepd"
+          chmod 755 "$PKG/sleepd/tb710fu-sleepd"
+          codesign --force --sign - "$PKG/sleepd/tb710fu-sleepd"
+          codesign --verify --strict "$PKG/sleepd/tb710fu-sleepd"
+          cp tools/tb710fu-sleepd/org.unixnu.tb710fu.sleepd.plist "$PKG/sleepd/org.unixnu.tb710fu.sleepd.plist"
+          chmod 644 "$PKG/sleepd/org.unixnu.tb710fu.sleepd.plist"
+          plutil -lint "$PKG/sleepd/org.unixnu.tb710fu.sleepd.plist"
+
+          echo "=== [6/10] Building tb710fu-audiomxd-guard (audio idle power daemon + host self-test) ==="
+          mkdir -p "$WORK/build-audio-idle"
+          xcrun --sdk macosx clang++ -std=c++17 -fblocks -Wall -Wextra -Werror -O2 -arch "$HOST_ARCH" -isysroot "$SDK" \
+            tools/tb710fu-audio-idle/check.cpp -framework CoreFoundation -framework IOKit -framework CoreAudio \
+            -o "$WORK/build-audio-idle/idle-check-host"
+          "$WORK/build-audio-idle/idle-check-host"
+          xcrun --sdk macosx clang++ -std=c++17 -fblocks -Wall -Wextra -Werror -O2 -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" \
+            tools/tb710fu-audio-idle/main.cpp -framework SystemConfiguration -framework CoreFoundation -framework IOKit -framework CoreAudio \
+            -o "$PKG/audio-idle/tb710fu-audiomxd-guard"
+          chmod 755 "$PKG/audio-idle/tb710fu-audiomxd-guard"
+          codesign --force --sign - "$PKG/audio-idle/tb710fu-audiomxd-guard"
+          codesign --verify --strict "$PKG/audio-idle/tb710fu-audiomxd-guard"
+          cp tools/org.unixnu.audiomxd-guard.plist "$PKG/audio-idle/org.unixnu.audiomxd-guard.plist"
+          cp tools/tb710fu-audiomxd-guard.sh "$PKG/audio-idle/tb710fu-audiomxd-guard.sh"
+          chmod 644 "$PKG/audio-idle/org.unixnu.audiomxd-guard.plist"
+          chmod 755 "$PKG/audio-idle/tb710fu-audiomxd-guard.sh"
+          plutil -lint "$PKG/audio-idle/org.unixnu.audiomxd-guard.plist"
+
+          echo "=== [7/10] Building WiFiRegion.app (Wi-Fi 11d region & 5 GHz UI + host self-test) ==="
+          WIFI_SRC="tools/tb710fu-wifi-region"
+          WIFI_WORK="$WORK/build-wifi-region"
+          WIFI_APP="$PKG/WiFiRegion/WiFiRegion.app"
+          mkdir -p "$WIFI_WORK/tmp" "$WIFI_WORK/cache-host" "$WIFI_WORK/cache-arm64" \
+            "$WIFI_APP/Contents/MacOS" "$WIFI_APP/Contents/Resources"
+          SWIFT_PLUGINS="$(xcrun --sdk macosx --show-sdk-platform-path)/Developer/usr/lib/swift/host/plugins"
+          SWIFT_EXTRA=()
+          if [ -f "$SWIFT_PLUGINS/libSwiftUIMacros.dylib" ]; then
+            SWIFT_EXTRA=(-plugin-path "$SWIFT_PLUGINS")
+          fi
+          TMPDIR="$WIFI_WORK/tmp/" CLANG_MODULE_CACHE_PATH="$WIFI_WORK/cache-host" SWIFT_MODULECACHE_PATH="$WIFI_WORK/cache-host" \
+            xcrun swiftc -O -target "${HOST_ARCH}-apple-macos14.0" -parse-as-library -warnings-as-errors \
+            -sdk "$SDK" -module-cache-path "$WIFI_WORK/cache-host" "${SWIFT_EXTRA[@]}" \
+            "$WIFI_SRC/Radio.swift" "$WIFI_SRC/Tests.swift" -o "$WIFI_WORK/check-host"
+          "$WIFI_WORK/check-host"
+          plutil -lint "$WIFI_SRC/Info.plist"
+          cp "$WIFI_SRC/Info.plist" "$WIFI_APP/Contents/Info.plist"
+          TMPDIR="$WIFI_WORK/tmp/" CLANG_MODULE_CACHE_PATH="$WIFI_WORK/cache-arm64" SWIFT_MODULECACHE_PATH="$WIFI_WORK/cache-arm64" \
+            xcrun swiftc -O -target arm64-apple-macos14.0 -parse-as-library -warnings-as-errors \
+            -sdk "$SDK" -module-cache-path "$WIFI_WORK/cache-arm64" "${SWIFT_EXTRA[@]}" \
+            "$WIFI_SRC/Radio.swift" "$WIFI_SRC/RegionApp.swift" -o "$WIFI_APP/Contents/MacOS/WiFiRegion"
+          TMPDIR="$WIFI_WORK/tmp/" CLANG_MODULE_CACHE_PATH="$WIFI_WORK/cache-host" SWIFT_MODULECACHE_PATH="$WIFI_WORK/cache-host" \
+            xcrun swiftc -O -target "${HOST_ARCH}-apple-macos14.0" -parse-as-library -warnings-as-errors \
+            -sdk "$SDK" -module-cache-path "$WIFI_WORK/cache-host" "${SWIFT_EXTRA[@]}" \
+            "$WIFI_SRC/Icon.swift" -o "$WIFI_WORK/draw-host"
+          "$WIFI_WORK/draw-host" "$WIFI_WORK/WiFiRegion.iconset"
+          iconutil -c icns "$WIFI_WORK/WiFiRegion.iconset" -o "$WIFI_APP/Contents/Resources/WiFiRegion.icns"
+          codesign -f -s - --timestamp=none --options runtime "$WIFI_APP"
+          codesign --verify --deep --strict "$WIFI_APP"
+
+          echo "=== [8/10] Building tb710fu-dp-mode (USB-C DP/HDMI external display mode utility) ==="
+          xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" \
+            -Wall -Wextra -Werror -O2 \
+            -framework CoreGraphics -framework CoreFoundation \
+            tools/tb710fu-dp-mode.m \
+            -o "$PKG/dp-mode/tb710fu-dp-mode"
+          chmod 755 "$PKG/dp-mode/tb710fu-dp-mode"
+          codesign --force --sign - "$PKG/dp-mode/tb710fu-dp-mode"
+          codesign --verify --strict "$PKG/dp-mode/tb710fu-dp-mode"
+
+          echo "=== [9/10] Building tb710fu-field diagnostics (check, compare, target + host self-tests) ==="
+          FIELD_HOST="$WORK/build-field-host"
+          mkdir -p "$FIELD_HOST"
+          xcrun --sdk macosx clang -arch "$HOST_ARCH" -isysroot "$SDK" -fobjc-arc -Wall -Wextra -Werror -O2 \
+            -framework Foundation -framework IOKit tools/tb710fu-field/check.m -o "$FIELD_HOST/tb710fu-check"
+          xcrun --sdk macosx clang -arch "$HOST_ARCH" -isysroot "$SDK" -fobjc-arc -Wall -Wextra -Werror -O2 \
+            -framework Foundation tools/tb710fu-field/compare.m -o "$FIELD_HOST/tb710fu-compare"
+          xcrun --sdk macosx clang -arch "$HOST_ARCH" -isysroot "$SDK" -fobjc-arc -Wall -Wextra -Werror -O2 \
+            -framework Foundation -framework AppKit -framework IOKit \
+            tools/tb710fu-field/target.m tools/tb710fu-field/TBPenWindow.m -o "$FIELD_HOST/tb710fu-target"
+          "$FIELD_HOST/tb710fu-check" --self-test
+          "$FIELD_HOST/tb710fu-compare" --self-test
+          "$FIELD_HOST/tb710fu-target" --self-test
+
+          xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" -fobjc-arc -Wall -Wextra -Werror -O2 \
+            -framework Foundation -framework IOKit tools/tb710fu-field/check.m -o "$PKG/field/tb710fu-check"
+          xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" -fobjc-arc -Wall -Wextra -Werror -O2 \
+            -framework Foundation tools/tb710fu-field/compare.m -o "$PKG/field/tb710fu-compare"
+          xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=26.0 -isysroot "$SDK" -fobjc-arc -Wall -Wextra -Werror -O2 \
+            -framework Foundation -framework AppKit -framework IOKit \
+            tools/tb710fu-field/target.m tools/tb710fu-field/TBPenWindow.m -o "$PKG/field/tb710fu-target"
+          for fbin in tb710fu-check tb710fu-compare tb710fu-target; do
+            chmod 755 "$PKG/field/$fbin"
+            codesign --force --sign - "$PKG/field/$fbin"
+            codesign --verify --strict "$PKG/field/$fbin"
+          done
+          cp tools/tb710fu-field/README.md "$PKG/field/README.md"
+          cp tools/tb710fu-field/pen-service.sh "$PKG/field/pen-service.sh"
+          chmod 644 "$PKG/field/README.md"
+          chmod 755 "$PKG/field/pen-service.sh"
+
+          echo "=== [10/10] Verifying all 14 arm64 slices, sensors.pack & creating V24 archive ==="
           BINS=(
             "$PKG/OPDTouchControl/OPDTouchControl.app/Contents/MacOS/OPDTouchControl"
             "$PKG/OPDTouchControl/OPDTouchControl.app/Contents/PlugIns/OPDTouchControlWidget.appex/Contents/MacOS/OPDTouchControlWidget"
@@ -137,6 +253,13 @@ jobs:
             "$PKG/OPDUnlock/opd-unlock-ctl"
             "$PKG/power-mode/tb710fu-power-mode"
             "$PKG/OPDPenBridge/OPDPenBridge.app/Contents/MacOS/OPDPenBridge"
+            "$PKG/sleepd/tb710fu-sleepd"
+            "$PKG/audio-idle/tb710fu-audiomxd-guard"
+            "$PKG/WiFiRegion/WiFiRegion.app/Contents/MacOS/WiFiRegion"
+            "$PKG/dp-mode/tb710fu-dp-mode"
+            "$PKG/field/tb710fu-check"
+            "$PKG/field/tb710fu-compare"
+            "$PKG/field/tb710fu-target"
           )
           for b in "${BINS[@]}"; do
             ARCHS="$(lipo -archs "$b")"
@@ -154,23 +277,23 @@ jobs:
             echo "Host: $(sw_vers -productName) $(sw_vers -productVersion) ($(sw_vers -buildVersion)) $(uname -m)"
             xcodebuild -version
             echo "SDK: $SDK"
-            echo "--- Binaries ---"
+            echo "--- Binaries (14 arm64 executables) ---"
             file "${BINS[@]}"
             echo "--- Metadata.appintents ---"
             ls -la "$PKG/OPDTouchControl/OPDTouchControl.app/Contents/PlugIns/OPDTouchControlWidget.appex/Contents/Resources/Metadata.appintents"
           } | tee "$WORK/release/build-info.txt"
 
-          COPYFILE_DISABLE=1 tar -C "$WORK" -czf "$WORK/release/tb710fu-touch-suite-V22-arm64.tar.gz" tb710fu-touch-suite-V22
+          COPYFILE_DISABLE=1 tar -C "$WORK" -czf "$WORK/release/tb710fu-userspace-suite-V24-arm64.tar.gz" tb710fu-userspace-suite-V24
           (
             cd "$WORK/release"
-            shasum -a 256 tb710fu-touch-suite-V22-arm64.tar.gz build-info.txt > SHA256SUMS.txt
+            shasum -a 256 tb710fu-userspace-suite-V24-arm64.tar.gz build-info.txt > SHA256SUMS.txt
             cat SHA256SUMS.txt
-            ls -lh tb710fu-touch-suite-V22-arm64.tar.gz
+            ls -lh tb710fu-userspace-suite-V24-arm64.tar.gz
           )
 
-      - name: Upload built touch suite archive
+      - name: Upload built V24 userspace suite archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: tb710fu-touch-suite-V22-arm64-${{ matrix.runner }}-${{ github.run_id }}
+          name: tb710fu-userspace-suite-V24-arm64-${{ matrix.runner }}-${{ github.run_id }}
           path: .work/touch-suite-out/release/
           retention-days: 14
