@@ -14,14 +14,14 @@ distinguish the wire timing from a scaled desktop size.
 | USB-C to DP, 1920×1080 at 120 Hz | Enumerated by CoreGraphics. Mode switching exercised in host replay, not confirmed on the physical display. |
 
 These are observations from the source branch, not hardware sign-off for
-every revision of this patch or other monitor firmware. The direct P276MV
+every revision of this patch or other monitor firmware. One direct P276MV
 EDID lacks a QHD120 descriptor. Only its matching four-lane profile gets an
 additional, non-preferred 497.75 MHz timing taken from the other input.
 The original EDID and existing mode IDs stay intact.
 
-The stream is RGB888 SST. DSC and FEC capabilities are reported, not enabled.
-CTA VIC 118 is recognized but its 1188 MHz RGB timing exceeds even four HBR3
-lanes. This driver does not offer 4K120 or take resources from the panel.
+The default is uncompressed RGB888 SST, with the internal panel online.
+CTA VIC 118 at 1188 MHz would need 28.512 Gbit/s; four HBR3 lanes carry
+25.92 Gbit/s. The opt-in experiment below is **not** a verified 4K120 mode.
 
 ## Inspecting an active link
 
@@ -39,7 +39,7 @@ frames, not just the initial black buffer. Compare underrun counts within
 one stream. A new stream resets its baseline. A zero DMA error count alone
 does not rule out an interface underrun.
 
-The optional user tool uses only modes already published by CoreGraphics.
+The optional tool selects modes published by CoreGraphics.
 Build it on a Mac and copy the executable separately to the tablet:
 
 ```sh
@@ -55,13 +55,32 @@ mode, provided the display and preview are still current. It will not reset
 all displays after a hotplug or overwrite a later manual selection. This is
 not a kernel watchdog; don't kill the process during a preview.
 
+## Experimental external-only trial
+
+Start from an extended 4K60 desktop with the built-in display as main.
+Only a matching direct P276MV with four lanes, VIC 118, DSC 1.2 support
+for four slices and FEC can qualify. The 256- and 384-byte EDIDs are checked
+independently of the QHD quirk. A fresh capability check must pass before
+turning off the panel. Do not bypass a refusal or try this through a dock.
+
+In an interactive terminal, run `sudo -v` then `./dp-mode exclusive-120`. This
+uses an app-scoped macOS display configuration and a privileged kernel lease.
+The panel goes offline to lend four display pipes. Only confirm with `y` and
+Return within eight seconds if output is stable. Return again to exit.
+A stalled tool stops renewing the 15-second lease. The kernel requests a
+return after draining the external pipe; this is not proof that the sink
+or the panel recovered. Disconnect DP if output is lost or flickers.
+
 ## Implementation and rollback
 
 - The OTG worker routes AUX via WCD939x and trains the combo PHY. Extended
   DPCD is read only when advertised. Eligible direct links can fall back
   from HBR3 to HBR2. Published modes must fit the trained link, bridge and
   scanout buffer. A video-start downgrade cannot invalidate published modes.
-- CTL4 uses LM4/5 and INTF0. Split output uses DMA4/5. Single-pixel dock
+- When UCSI reports an unplug, both root ports must be idle for 100 ms.
+  Recheck the cable generation and port state before releasing the host.
+  Wait for DP to stop and return borrowed panel resources before PHY reset.
+- In dual-display mode CTL4 uses LM4/5 and INTF0. Split output uses DMA4/5. Single-pixel dock
   modes prefer DMA2 when free, otherwise DMA4. SMMU slots 0–7 remain
   internal; 8–10 pin direct surfaces, 11 and 13 alternate staged frames,
   and 12 is for bars.

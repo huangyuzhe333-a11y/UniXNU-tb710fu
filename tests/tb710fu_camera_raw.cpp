@@ -12,6 +12,7 @@ static Stats expected, actual;
 static struct { int32_t orientMask; uint32_t awbRGain, ispGain, awbBGain; } gCam;
 
 #include "baseline.inc"
+#include "tb710fu_raw_reference.h"
 
 struct Sensor { unsigned width, height, stride; bool rear; };
 static const Sensor sensors[] = {{2080,1170,2608,true}, {2104,1560,2640,false}};
@@ -31,6 +32,8 @@ static __attribute__((noinline)) void run(const Sensor &s, bool fast, const uint
 
 static void check(const Sensor &s, const uint8_t *visible = rawInput, uint8_t *output = after) {
     run(s, false);
+    assert(expected.count == 1800);
+    scalarBayer(rawInput, s.width, s.height, s.stride, s.rear, before);
     run(s, true, visible, output);
     assert(memcmp(before, output, sizeof(before)) == 0);
     assert(actual.count == 1800 && actual.count == expected.count &&
@@ -75,6 +78,8 @@ int main() {
         for (unsigned i = 0; i < 11; ++i) {
             if (i & 1) { current[i] = elapsed(s, true); original[i] = elapsed(s, false); }
             else { original[i] = elapsed(s, false); current[i] = elapsed(s, true); }
+            // Time the pinned original, then compare to the new scalar model outside the timer.
+            scalarBayer(rawInput, s.width, s.height, s.stride, s.rear, before);
             assert(!memcmp(before, after, sizeof(before)));
         }
         printf("%s source=%ux%u baseline_ns=%llu new_ns=%llu\n", s.rear ? "rear" : "front", s.width, s.height,

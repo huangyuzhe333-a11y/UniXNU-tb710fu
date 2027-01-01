@@ -73,6 +73,8 @@ static const QcomPdDomain kDomains[] = {
     {"msm/modem/root_pd",  180u, kGpsSvc},
 };
 
+static uint32_t gSscDarkWaits;
+
 struct QrtrPkt {
     uint64_t arrivalMs;
     uint32_t epoch;
@@ -197,9 +199,7 @@ struct SensorsState {
     bool     screenPaused = false;
     SscStop  alsStop{}, accelStop{}, gravStop{}, gyroStop{};
     // HID bridge sync
-    bool     alsHidSeeded = false, alsHidPending = false, alsHidRetry = false;
-    uint32_t alsHidAnchor = 0, alsHidDeferred = 0, alsHidErrors = 0, alsHidRequested = 0;
-    uint64_t alsHidLastMs = 0;
+    bool     alsHidSeeded = false;
     uint32_t alsHidPushes = 0;
     uint32_t accelHidPushes = 0;
     uint32_t qmiTx = 0;
@@ -213,7 +213,6 @@ struct SensorsState {
 };
 
 static SensorsState gSens;
-static uint32_t gSscDarkLong, gSscDarkRetry;
 
 static inline void dsb() { __asm__ volatile("dsb sy" ::: "memory"); }
 
@@ -663,59 +662,11 @@ static void requestMotionStream(SscStop &stop, const SscSuid &suid, uint32_t rat
     last = now;
 }
 
-static void resetAlsDelivery()
-{
-    gSens.alsHidSeeded = gSens.alsHidPending = gSens.alsHidRetry = false;
-}
-
-// SSC worker only. Coalesce small changes inside the HID Report Interval,
-// capped at the 200 ms default. Keep the STK6B9X reading and kernel loop
-// at full precision. The first sample, a crossing through zero or a step
-// of 1 lux or 12.5% always bypasses the quiet window.
-static void deliverAls(uint32_t mlux, uint64_t now, bool fresh)
-{
-    const uint32_t requested = tb710fu_hid_als_cache(mlux);
-    gSens.alsHidRequested = requested;
-    if (!tb710fu_hid_als_ready()) {
-        resetAlsDelivery();
-        gSens.alsHidPending = true;
-        return;
-    }
-    const uint32_t interval = requested < 200u ? requested : 200u;
-    const uint32_t old = gSens.alsHidAnchor;
-    const uint32_t diff = old > mlux ? old - mlux : mlux - old;
-    const bool quiet = !diff || (mlux && diff < 1000u && diff * 8u < old);
-    const bool forward = now >= gSens.alsHidLastMs;
-    const uint64_t elapsed = now - gSens.alsHidLastMs;
-    if (gSens.alsHidRetry && !fresh && forward && elapsed < 200u) return;
-    if (gSens.alsHidSeeded && quiet && forward && elapsed < interval) {
-        // A quiet excursion that returned to the last published value
-        // needs no trailing report. There is no additional timer.
-        gSens.alsHidPending = diff != 0;
-        if (fresh) ++gSens.alsHidDeferred;
-        return;
-    }
-    gSens.alsHidLastMs = now;
-    if (tb710fu_hid_als_report(mlux)) {
-        gSens.alsHidAnchor = mlux;
-        gSens.alsHidSeeded = true;
-        gSens.alsHidPending = gSens.alsHidRetry = false;
-        ++gSens.alsHidPushes;
-    } else {
-        // Permit one retry for the last sample of an on-change stream.
-        // A disconnected HID consumer must not start a polling loop.
-        gSens.alsHidSeeded = false;
-        gSens.alsHidPending = fresh || !gSens.alsHidRetry;
-        gSens.alsHidRetry = gSens.alsHidPending;
-        ++gSens.alsHidErrors;
-    }
-}
-
 static void invalidateAlsSource()
 {
     gSens.alsReplyPending = false;
     gSens.subSent = gSens.subAcked = gSens.alsConfigTried = false;
-    resetAlsDelivery();
+    gSens.alsHidSeeded = false;
     __atomic_store_n(&gSens.alsLastMlux, -1, __ATOMIC_RELEASE);
 }
 
@@ -741,7 +692,7 @@ static void onSscReceive(void *, QcomQrtr *q, uint32_t, uint32_t node, uint32_t 
                     // Do not let cached pre-blank lux suppress the retry.
                     gSens.alsStop.retire(gSens.alsSuid, gSens.subSent);
                     gSens.subSent = false;
-                    resetAlsDelivery();
+                    gSens.alsHidSeeded = false;
                     gSens.alsConfigMs = nowMs();
                     __atomic_store_n(&gSens.alsLastMlux, -1, __ATOMIC_RELEASE);
                 }
@@ -822,7 +773,11 @@ static void onSscReceive(void *, QcomQrtr *q, uint32_t, uint32_t node, uint32_t 
                         gSens.alsEvents++;
                         __atomic_store_n(&gSens.alsLastMlux, (int32_t)mlux, __ATOMIC_RELEASE);
                         tb710fu_backlight_auto_lux(mlux);
-                        deliverAls(mlux, nowMs(), true);
+                        if (tb710fu_hid_als_ready()) {
+                            tb710fu_hid_als_report(mlux);
+                            gSens.alsHidSeeded = true;
+                            gSens.alsHidPushes++;
+                        }
                     }
                 }
             } else if (liveSource && gSens.accelSubSent && gSens.accelSuidFound && ssc_suid_equal(&evs.suid, &gSens.accelSuid) &&
@@ -962,17 +917,6 @@ static void serviceSensorQrtr()
     updateSscProvider();
 }
 
-// The event word also carries QRTR link/RX notifications. Never extend
-// a deadline while a disable request, HELLO or RESUME_TX needs service.
-static uint32_t sscWaitMs(bool panelOff, bool ramping)
-{
-    if (!panelOff) return ramping ? 100u : 250u;
-    const bool stable = gSens.snsUp && gSens.screenPaused && !stopsPending() &&
-                        gSens.qrtr.hello_sent && !gSens.qrtr.resume_owed;
-    __atomic_fetch_add(stable ? &gSscDarkLong : &gSscDarkRetry, 1u, __ATOMIC_RELAXED);
-    return stable ? 5000u : 1000u;
-}
-
 static void sscWorker(void *, wait_result_t)
 {
     thread_set_thread_name(current_thread(), "tb710fu-als-ssc");
@@ -989,7 +933,9 @@ static void sscWorker(void *, wait_result_t)
             continue;
         }
         const bool panelOff = tb710fu_backlight_is_off();
-        (void)waitVar(&gSens.qrtrEvents, sscWaitMs(panelOff, ramping));
+        if (panelOff)
+            __atomic_fetch_add(&gSscDarkWaits, 1u, __ATOMIC_RELAXED);
+        (void)waitVar(&gSens.qrtrEvents, panelOff ? 1000u : (ramping ? 100u : 250u));
 
         serviceSensorQrtr();
         const bool motionOnline = gSens.snsUp;
@@ -1005,7 +951,7 @@ static void sscWorker(void *, wait_result_t)
                 gSens.gyroStop.retire(gSens.gyroSuid, gSens.gyroSubSent);
                 gSens.subSent = gSens.subAcked = gSens.alsReplyPending = false;
                 gSens.alsConfigTried = false;
-                resetAlsDelivery();
+                gSens.alsHidSeeded = false;
                 resetMotionSubscriptions(false);
                 gSens.gyroSubSent = gSens.gyroConfigTried = false;
                 __atomic_store_n(&gSens.gyroValid, 0u, __ATOMIC_RELEASE);
@@ -1109,25 +1055,21 @@ static void sscWorker(void *, wait_result_t)
             }
         }
 
-        // Seed AppleHIDALS.plugin on late attachment and flush the last
-        // deferred value on an existing worker pass, even if SSC goes quiet.
-        if (gSens.alsHidPending && gSens.subSent && !screenOffNow &&
-            tb710fu_hid_als_ready() && !tb710fu_backlight_is_off()) {
+        // Seed AppleHIDALS.plugin with the latest lux as soon as the HID device starts
+        if (!screenOffNow && gSens.subSent && !gSens.alsHidSeeded && tb710fu_hid_als_ready()) {
             const int32_t mlux = __atomic_load_n(&gSens.alsLastMlux, __ATOMIC_ACQUIRE);
-            if (mlux >= 0) deliverAls((uint32_t)mlux, nowMs(), false);
+            if (mlux >= 0) {
+                tb710fu_hid_als_report((uint32_t)mlux);
+                gSens.alsHidSeeded = true;
+                gSens.alsHidPushes++;
+            }
         }
 
-        ramping = !screenOffNow && tb710fu_backlight_auto_tick();
+        ramping = tb710fu_backlight_auto_tick();
     }
 }
 
 } // namespace
-
-extern "C" void tb710fu_ssc_idle_counts(uint32_t *stable, uint32_t *retry)
-{
-    *stable = __atomic_load_n(&gSscDarkLong, __ATOMIC_RELAXED);
-    *retry = __atomic_load_n(&gSscDarkRetry, __ATOMIC_RELAXED);
-}
 
 extern "C" void tb710fu_sensors_panel_changed(void)
 {
@@ -1196,6 +1138,11 @@ extern "C" int32_t tb710fu_als_get_mlux(void)
     return __atomic_load_n(&gSens.alsLastMlux, __ATOMIC_ACQUIRE);
 }
 
+extern "C" uint32_t tb710fu_ssc_dark_waits(void)
+{
+    return __atomic_load_n(&gSscDarkWaits, __ATOMIC_RELAXED);
+}
+
 extern "C" int tb710fu_accel_get_mms2(int32_t out[3])
 {
     return readMotion(gSens.accelSample, out);
@@ -1241,7 +1188,7 @@ extern "C" size_t tb710fu_sensors_report(char *dst, size_t cap)
         "TB710FU Sensors: started=%u pack=(st=%d addon=%u bytes=%llu) smmu=0x%x%s%s\n"
         "rpc: ch=%u stage=%d err=%d frame=%s att=%u init=%u rel=%d calls=%u opens=%u miss=%u reads=%u ref=%u%s%s\n"
         "qrtr: ch=%u hello=%u/%u rem=%u servloc=%u/%u sns=%u(%u:%u) tx=%u resp=%u ind=%u\n"
-        "als: suid=%u sub=%u/%u ev=%u mlux=%d raw=0x%08x st=%u hid=%u(%u) kauto=%d goal=%u cur=%u trim=%d hid_ms=%u defer=%u errors=%u\n"
+        "als: suid=%u sub=%u/%u ev=%u mlux=%d raw=0x%08x st=%u hid=%u(%u) kauto=%d goal=%u cur=%u trim=%d\n"
         "accel: suid=%u sub=%u ev=%u mms2=(%d,%d,%d) hid=%u(%u)\n"
         "gravity: suid=%u sub=%u ev=%u mms2=(%d,%d,%d) orient=%d\n"
         "gyro: suid=%u sub=%u ev=%u mrads=(%d,%d,%d)\n",
@@ -1262,7 +1209,6 @@ extern "C" size_t tb710fu_sensors_report(char *dst, size_t cap)
         gSens.alsLastRawBits, gSens.alsLastStatus,
         unsigned(tb710fu_hid_als_ready()), gSens.alsHidPushes,
         tb710fu_backlight_auto_get_enabled(), blGoal, blCur, blTrim,
-        gSens.alsHidRequested, gSens.alsHidDeferred, gSens.alsHidErrors,
         unsigned(gSens.accelSuidFound), unsigned(gSens.accelSubSent), gSens.accelEvents,
         acc[0], acc[1], acc[2], unsigned(tb710fu_hid_accel_ready()), gSens.accelHidPushes,
         unsigned(gSens.gravSuidFound), unsigned(gSens.gravSubSent), gSens.gravEvents,

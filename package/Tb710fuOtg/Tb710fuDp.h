@@ -123,9 +123,14 @@ struct PowerSample {
 
 // DPCD 00000h and 02200h are separate snapshots, not fields to OR together.
 // Optional reads never turn a usable base receiver into a failed AUX probe.
+struct CompressionCaps {
+    uint8_t dsc[16], fec;
+    int dscRc, fecRc; // 0 skipped, positive byte count, negative error
+};
 struct ReceiverCaps {
-    uint8_t base[16], ext[16], dsc[16], fec;
-    int extRc, dscRc, fecRc; // 0 skipped, positive byte count, negative error
+    uint8_t base[16], ext[16];
+    CompressionCaps early, trained;
+    int extRc;
     bool extended;
     int hbr3Error;
 };
@@ -139,6 +144,7 @@ struct State {
     bool mapped;
     bool workPending;
     bool retrainReq;
+    bool usbParked; // No DP AUX, bring-up or PHY inspection during CDC/Host handoff.
     bool bistWanted;
     bool bistActive;
     bool disabled;
@@ -185,6 +191,10 @@ struct State {
     Tb710fuDpTiming nativeMode;
     bool activeModeValid;
     bool vic118, qhdQuirk;
+    bool fecRequested, fecConfirmed;
+    int exclusive, exclusiveError;
+    uint64_t renewed;
+    unsigned watchFrame, stalls;
 
     uint32_t trainedRateMbps;
     uint32_t trainedLanes;
@@ -221,7 +231,7 @@ struct State {
 
 static State gDp = {};
 static struct sysctl_oid gDpStatusOid, gDpReceiverOid;
-static struct sysctl_oid gDpPowerOid;
+static struct sysctl_oid gDpPowerOid, gDpExclusiveOid;
 static struct sysctl_oid gDpBistOid;
 static struct sysctl_oid gDpRetrainOid;
 static struct sysctl_oid gDpModeOid;
@@ -248,6 +258,26 @@ static void auxResetAndEnable() {
     wr(kAux + kRegAuxLimits, 0xffffu);
     wr(kAux + kRegAuxCtrl, 0x01u);
     auxClearHwIrq();
+}
+
+// The first FIFO word is the reply, not payload. As in Qualcomm dp_aux,
+// check the zero-based byte index after discarding it. Drain even on error.
+// Only compression probes require strict indices: do not change link training,
+// EDID or ordinary display behavior on controllers with different FIFO tags.
+template <typename Next>
+static int readAuxPayload(uint8_t *buf, unsigned size, bool strict, Next next) {
+    (void)next();
+    bool valid = true;
+    for (unsigned i = 0; i < size; ++i) {
+        const uint32_t word = next();
+        if (strict && ((word >> 16) & 0xffu) != i) valid = false;
+        buf[i] = uint8_t(word >> 8);
+    }
+    if (!valid) {
+        memset(buf, 0, size);
+        return -100; // EPROTO: completed interrupt but inconsistent payload
+    }
+    return int(size);
 }
 
 static int auxTransferOnce(bool native, bool isRead, uint32_t addr, uint8_t *buf, uint32_t size,
@@ -302,16 +332,12 @@ static int auxTransferOnce(bool native, bool isRead, uint32_t addr, uint8_t *buf
     if (st & kIntrI2cNack) { gDp.lastAuxRc = -6; return -6; }
     if (!(st & kIntrAuxDone)) { gDp.lastAuxRc = -5; return -5; }
     gDp.lastAuxRc = (int)size;
-
     if (isRead) {
         wr(kAux + kRegAuxData, 0x80000001u);
-        (void)rd(kAux + kRegAuxData);
-        for (uint32_t i = 0; i < size; ++i) {
-            const uint32_t d = rd(kAux + kRegAuxData);
-            buf[i] = (uint8_t)((d >> 8) & 0xffu);
-        }
+        const bool strict = native && (addr == 0x60u || addr == 0x90u || addr == 0x160u || addr == 0x280u);
+        gDp.lastAuxRc = readAuxPayload(buf, size, strict, [] { return rd(kAux + kRegAuxData); });
     }
-    return (int)size;
+    return gDp.lastAuxRc;
 }
 
 static int auxDpcdRead(uint32_t addr, uint8_t *buf, uint32_t size) {
@@ -344,6 +370,24 @@ static int readOptionalCaps(uint32_t addr, uint8_t *out, uint32_t n) {
     return rc;
 }
 
+// One sample, never a union of support bits from different points in time.
+// Read FEC first like dp_panel, but keep DSC for diagnostics even with FEC off.
+template <typename Read>
+static CompressionCaps readCompressionCaps(Read read) {
+    CompressionCaps c = {};
+    c.fecRc = read(0x90u, &c.fec, 1u);
+    if (c.fecRc != 1 || c.fec == 0xffu) {
+        if (c.fecRc >= 0) c.fecRc = -5;
+        c.fec = 0;
+    }
+    c.dscRc = read(0x60u, c.dsc, sizeof(c.dsc));
+    if (c.dscRc != int(sizeof(c.dsc)) || c.dsc[0] == 0xffu) {
+        if (c.dscRc >= 0) c.dscRc = -5;
+        memset(c.dsc, 0, sizeof(c.dsc));
+    }
+    return c;
+}
+
 template <typename Read>
 static void probeReceiverCaps(Read read) {
     auto &rx = gDp.rx;
@@ -356,20 +400,9 @@ static void probeReceiverCaps(Read read) {
             rx.extended = true;
         }
     }
-    // Receiver capability only. Neither DSC_ENABLE nor FEC_CONFIGURATION
-    // may be written until the source has a complete encoder and PPS path.
-    if (gDp.dpcd[0] >= 0x14u && gDp.dpcd[0] <= 0x21u) {
-        rx.dscRc = read(0x60u, rx.dsc, sizeof(rx.dsc));
-        if (rx.dscRc != 16 || rx.dsc[0] == 0xffu) {
-            if (rx.dscRc >= 0) rx.dscRc = -5;
-            memset(rx.dsc, 0, sizeof(rx.dsc));
-        }
-        rx.fecRc = read(0x90u, &rx.fec, 1u);
-        if (rx.fecRc != 1 || rx.fec == 0xffu) {
-            if (rx.fecRc >= 0) rx.fecRc = -5;
-            rx.fec = 0;
-        }
-    }
+    // Before EDID and D0. This sample is diagnostic only, never admission.
+    if (gDp.dpcd[0] >= 0x14u && gDp.dpcd[0] <= 0x21u)
+        rx.early = readCompressionCaps(read);
 }
 
 static int auxDpcdWrite(uint32_t addr, const uint8_t *buf, uint32_t size) {
@@ -674,6 +707,63 @@ static void appendP276Qhd120(uint32_t lanes, uint32_t rateMbps) {
     gDp.qhdQuirk = gDp.modeCount > before;
 }
 
+// Only the two captured P276MV native DP profiles. FNV-1a identifies the
+// entire EDID, including extension order (not just the block checksums).
+// The 384-byte profile already has a 483.4 MHz QHD120 DTD; the optional
+// 497.75 MHz workaround for the 256-byte profile is unrelated to DSC.
+static uint32_t edidFingerprint() {
+    uint32_t hash = 2166136261u;
+    for (unsigned i = 0; i < gDp.edidLen; ++i)
+        hash = (hash ^ gDp.edidRaw[i]) * 16777619u;
+    return hash;
+}
+
+static const char *compressionRouteBlocker(unsigned lanes, unsigned rate) {
+    if (gDp.forceMode) return "forced";
+    if (gDp.isBranchConverter || gDp.muxCtrl != 2 || (gDp.dpcd[5] & 1u) ||
+        (gDp.pinAssignment != 3 && gDp.pinAssignment != 5)) return "not-direct";
+    if (lanes != 4 || (rate != 5400 && rate != 8100) || gDp.dpcd[0] < 0x14 ||
+        !validLinkCaps(gDp.dpcd) || (gDp.dpcd[2] & 31u) != 4 ||
+        unsigned(gDp.dpcd[1]) * 270u < rate) return "link";
+    if (gDp.productId != 0x90fc || memcmp(gDp.mfg, "LHC", 4) ||
+        memcmp(gDp.monitorName, "P276MV", 7)) return "identity";
+    if ((gDp.edidLen == 256 && edidFingerprint() == 0xa3fca3cbu) ||
+        (gDp.edidLen == 384 && edidFingerprint() == 0x8ef2ac75u)) return nullptr;
+    return "edid";
+}
+
+// Called once on successful bring-up, after D0 and training-pattern exit,
+// before IOAV sees any modes. An optional AUX failure must not fail 4K60.
+template <typename Read>
+static void probeTrainedCompression(Read read) {
+    gDp.rx.trained = {};
+    if (!compressionRouteBlocker(gDp.trainedLanes, gDp.trainedRateMbps))
+        gDp.rx.trained = readCompressionCaps(read);
+}
+
+static const char *compressionBlocker(unsigned lanes, unsigned rate) {
+    if (const char *why = compressionRouteBlocker(lanes, rate)) return why;
+    if (!gDp.vic118) return "no-vic118";
+    const auto &c = gDp.rx.trained;
+    if (!c.fecRc || !c.dscRc) return "not-sampled";
+    if (c.fecRc == -100 || c.dscRc == -100) return "fifo-index";
+    if (c.fecRc != 1) return "fec-read";
+    if (c.dscRc != 16) return "dsc-read";
+    if (!(c.fec & 1u)) return (c.dsc[0] & 1u) ? "fec-off" : "both-off";
+    if (!(c.dsc[0] & 1u)) return "dsc-off";
+    if (!DpDsc::supported(c.dsc)) return "dsc-profile";
+    return nullptr;
+}
+
+static bool canCompress(uint32_t lanes, uint32_t rate) {
+    return !compressionBlocker(lanes, rate);
+}
+
+static bool compressed(const Tb710fuDpTiming &m) {
+    return m.timing_key == 118 && sameTiming(m,makeCeaMode(118)) &&
+           canCompress(gDp.trainedLanes,gDp.trainedRateMbps);
+}
+
 static void collectModesForLink(uint32_t lanes, uint32_t rateMbps) {
     gDp.vic118 = gDp.qhdQuirk = false;
     gDp.modeCount = 0u;
@@ -740,6 +830,9 @@ static void collectModesForLink(uint32_t lanes, uint32_t rateMbps) {
         gDp.modeCount = 1;
     }
     for (unsigned i = 0; i < gDp.modeCount; ++i) gDp.modes[i].preferred = (i == best);
+    // Append after ranking. Never let a compressed mode become the boot mode.
+    if (canCompress(lanes,rateMbps) && gDp.modeCount < TB710FU_DP_MAX_MODES)
+        gDp.modes[gDp.modeCount++] = makeCeaMode(118);
     gDp.activeMode = gDp.modes[best];
     if (!gDp.nativeMode.h_active) gDp.nativeMode = gDp.activeMode;
     gDp.activeModeValid = true;
@@ -807,7 +900,61 @@ static void clearDesktopEvidence() {
 
 // Only after DPU drain. A video indication (e.g. 0x8001) can outlive the
 // stream; leave neither PUSH_IDLE nor CRC generation latched across clock gating.
+static void disableCompression() {
+    if (!gDp.fecRequested) return;
+    if (DpPhy::gPhy.linkClkOn) {
+        wr(kLink+kRegCompModeCtrl,0);
+        wr(kLink+kRegMainlinkCtrl,rd(kLink+kRegMainlinkCtrl) & ~((1u<<12) | (7u<<22)));
+    }
+    if (DpPhy::gPhy.pixelClkOn) wr(kP0+kRegDscDto,0);
+    if (gDp.hpdState && DpPhy::gPhy.auxReady) {
+        const uint8_t off = 0;
+        (void)auxDpcdWrite(0x160,&off,1);
+        (void)auxDpcdWrite(0x120,&off,1);
+    }
+    gDp.fecRequested = gDp.fecConfirmed = false;
+}
+
+static void setupPps() {
+    uint32_t pps[22], ecc[6];
+    DpDsc::packet(pps,ecc);
+    wr(kP0+0x84,DpDsc::dto);
+    wr(kP0+kRegDscDto,0x30109); // enable, widebus, N/D = 1/3
+    wr(kLink+0x184,0x7f1000); wr(kLink+0x188,0xa22300);
+    for (unsigned i = 0; i < 6; ++i) wr(kLink+0x18c+4*i,ecc[i]);
+    for (unsigned i = 0; i < 22; ++i) wr(kLink+0x1a8+4*i,pps[i]);
+    wr(kLink+kRegCompModeCtrl,(DpDsc::slice<<16) | (10u<<10) | (3u<<5) | 1u);
+    wr(kLink+0x2f8,(rd(kLink+0x2f8) & ~4u) | 1u);
+}
+
+// Panel offlining is a separate transaction from discovery. Check both
+// live support bits before granting the lease; these reads may only veto,
+// never augment the full post-training profile or publish another mode.
+static bool compressionStillPresent() {
+    if (!gDp.mapped || !DpPhy::gPhy.auxReady || !DpPhy::gPhy.linkClkOn) return false;
+    uint8_t fec = 0, dsc = 0;
+    return readOptionalCaps(0x90, &fec, 1) == 1 && fec != 0xff && (fec & 1) &&
+           readOptionalCaps(0x60, &dsc, 1) == 1 && dsc != 0xff && (dsc & 1);
+}
+
+static bool confirmCompression() {
+    const uint8_t on = 1;
+    for (unsigned i = 0; i < 5; ++i) {
+        wr(kLink+kRegMainlinkCtrl,rd(kLink+kRegMainlinkCtrl) | (15u<<22) | (1u<<12));
+        IODelay(1000);
+        uint8_t status = 0;
+        if (readOptionalCaps(0x280,&status,1) != 1 || status == 0xff || !(status & 1)) continue;
+        if (auxDpcdWrite(0x160,&on,1) != 1 || readOptionalCaps(0x160,&status,1) != 1 || status == 0xff || !(status & 1))
+            return false;
+        gDp.fecConfirmed = true;
+        wr(kLink+0x2f8,(rd(kLink+0x2f8) & ~4u) | 1u);
+        return true;
+    }
+    return false;
+}
+
 static void stopSourceLocked() {
+    disableCompression();
     clearDesktopEvidence();
     if (!gDp.mapped) return;
     const auto &phy = DpPhy::gPhy;
@@ -885,7 +1032,7 @@ static unsigned trainingDelayUs(bool cr) {
     return ri && ri <= 4u ? ri * 4000u : (cr ? 1000u : 4000u);
 }
 
-static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool enhanced, bool tps3) {
+static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool enhanced, bool tps3, bool dsc = false) {
     ++gDp.trainingAttempts;
     gDp.lastLinkRateTry = linkRateMbps;
     memset(gDp.lastTrainSt, 0, sizeof(gDp.lastTrainSt));
@@ -912,6 +1059,15 @@ static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool 
         return false;
     }
 
+    if (dsc) {
+        const uint8_t ready = 1;
+        gDp.fecRequested = true;
+        // Clear the previous decode indication (W1C) before asserting FEC_READY.
+        if (auxDpcdWrite(0x280,&ready,1) != 1 || auxDpcdWrite(0x120,&ready,1) != 1) {
+            gDp.lastErr = -141;
+            return false;
+        }
+    }
     uint8_t linkCfg[2];
     linkCfg[0] = (uint8_t)(linkRateMbps / 270u);
     linkCfg[1] = (uint8_t)(lanes | (enhanced ? 0x80u : 0x00u));
@@ -1075,6 +1231,7 @@ static bool failStreamLocked(int error) {
     if (!DpScanout::stop()) {
         gDp.stage = -6; // retain mappings and clocks until a confirmed drain
     } else if (gDp.mapped) {
+        disableCompression();
         if (DpPhy::gPhy.linkClkOn) wr(kLink + kRegStateCtrl, 0u);
         if (DpPhy::gPhy.pixelClkOn) {
             wr(kP0 + kRegTimingEngineEn, 0u);
@@ -1117,6 +1274,7 @@ static bool sendVideoLocked(const Tb710fuDpTiming &m, bool tpg) {
     }
     if (!(gDp.lastIntr2 & 1u)) return failStreamLocked(-123);
     if (!(gDp.lastMlReady & 1u)) return failStreamLocked(-124);
+    if (gDp.fecRequested && !confirmCompression()) return failStreamLocked(-142);
     // 0x205 is downstream telemetry, not proof of a visible image. Don't hold the
     // IOMFB gate through seven retries or substitute a previous receiver's answer.
     IODelay(4000);
@@ -1127,6 +1285,8 @@ static bool sendVideoLocked(const Tb710fuDpTiming &m, bool tpg) {
     }
     gDp.lastMlReady = rd(kLink + kRegMainlinkReady);
     if (!(gDp.lastMlReady & 1u)) return failStreamLocked(-124);
+    if (gDp.fecRequested && (!gDp.sinkSyncValid || gDp.sinkSync205 == 0xff || !(gDp.sinkSync205 & 1u)))
+        return failStreamLocked(-143);
     gDp.activeMode = m;
     gDp.activeModeValid = true;
     gDp.dpuRestarting = false;
@@ -1150,10 +1310,12 @@ static bool linkStillLockedLocked() {
 static bool programStreamLocked(const Tb710fuDpTiming &m, bool enableTpg, bool sendVideo) {
     if (DpScanout::isActive() || !gDp.mapped || !DpPhy::gPhy.linkClkOn) return false;
     beginStreamAttemptLocked();
-    if (!matchesSelection(m) || !modeFitsBudget(m, gDp.trainedLanes, gDp.trainedRateMbps))
+    const bool dsc = !enableTpg && gDp.exclusive == 1 && gDp.fecRequested && compressed(m);
+    if (!matchesSelection(m) || (!dsc && !modeFitsBudget(m, gDp.trainedLanes, gDp.trainedRateMbps)))
         return failStreamLocked(-126);
     DpTu::Registers tu;
-    if (!DpTu::calculate(m, gDp.trainedLanes, gDp.trainedRateMbps, tu))
+    if (!(dsc ? DpDsc::transfer(gDp.trainedRateMbps, tu) :
+                DpTu::calculate(m, gDp.trainedLanes, gDp.trainedRateMbps, tu)))
         return failStreamLocked(-128);
     const bool single = singlePixelDock(m);
     uint32_t pixM = 0u, pixN = 0u;
@@ -1202,6 +1364,7 @@ static bool programStreamLocked(const Tb710fuDpTiming &m, bool enableTpg, bool s
     wr(kLink + kRegValidBoundary, tu.boundary);
     wr(kLink + kRegTu, tu.tu);
     wr(kLink + kRegValidBoundary2, tu.boundary2);
+    if (dsc) setupPps();
 
     /* Clear both timing sources while the pixel and link clocks are live. */
     wr(kP0 + kRegTimingEngineEn, 0u);
@@ -1351,6 +1514,7 @@ static bool finishDisconnectHardwareLocked() {
         gDp.lastErr = -125;
         return false;
     }
+    gDp.exclusive = 0;
     powerDownSourceLocked(false);
     (void)Wcd939x::configure(gDp.orientation == 1u, false, true);
     gDp.stage = gDp.faultHold ? -5 : 0;
@@ -1376,7 +1540,36 @@ static bool pluggedLocked() {
 }
 
 static bool outputWantedLocked() {
-    return pluggedLocked() && gDp.forceMode != 4 && !gDp.faultHold;
+    return !gDp.usbParked && pluggedLocked() && gDp.forceMode != 4 && !gDp.faultHold;
+}
+
+// Both functions are called by the role worker WITHOUT gRoleLock. A parked
+// port still receives HPD updates; only the most recent configuration is
+// replayed after CDC has yielded and xHCI owns the PHY. Never hold the DP
+// lock across IOService termination, the framebuffer gate or a CDC wait.
+static bool parkForUsb() {
+    if (!gDp.lock) return true;
+    IOLockLock(gDp.lock);
+    const auto &phy = DpPhy::gPhy;
+    const bool drained = !gDp.hotplugNotifiedPlug && gDp.stage <= 0 && !gDp.exclusive &&
+        !gDp.fecRequested && !DpScanout::isActive() && !DpScanout::isStopping() &&
+        !DpScanout::Quad::panel.owned && !phy.rail && !phy.auxReady && !phy.linkClkOn && !phy.pixelClkOn;
+    if (drained) gDp.usbParked = true;
+    IOLockUnlock(gDp.lock);
+    return drained;
+}
+
+static void resumeAfterUsb() {
+    if (!gDp.lock) return;
+    IOLockLock(gDp.lock);
+    if (gDp.usbParked) {
+        gDp.usbParked = false;
+        if (outputWantedLocked()) {
+            gDp.retrainReq = gDp.workPending = true;
+            IOLockWakeup(gDp.lock, &gDp.workPending, false);
+        }
+    }
+    IOLockUnlock(gDp.lock);
 }
 
 static bool isTmdsPort(uint8_t type) {
@@ -1500,6 +1693,7 @@ static HotplugPending runBringupLocked(bool *outFinishDisconnect) {
         return {};
     }
 
+    probeTrainedCompression(readOptionalCaps);
     collectModesForLink(gDp.trainedLanes, gDp.trainedRateMbps);
     if (!gDp.activeModeValid) {
         gDp.stage = -5;
@@ -1527,6 +1721,7 @@ static HotplugPending runBringupLocked(bool *outFinishDisconnect) {
 static void processWork() {
     IOLockLock(gDp.lock);
     gDp.workPending = false;
+    if (gDp.usbParked) { IOLockUnlock(gDp.lock); return; }
     const bool retrain = gDp.retrainReq;
     gDp.retrainReq = false;
     const bool irqOnly = !retrain && gDp.hpdIrq && gDp.bistWanted == gDp.bistActive;
@@ -1550,9 +1745,12 @@ static void processWork() {
         dispatchHotplugUnlocked(out);
         IOLockLock(gDp.lock);
         for (unsigned retry = 0; !finishDisconnectHardwareLocked(); ++retry) {
+            const bool lent = DpScanout::Quad::panel.owned;
             IOLockUnlock(gDp.lock);
-            if (retry >= 15u) return;
-            IOSleep(50);
+            // A timed-out FLUSH does not release the DMA mappings. While DSI
+            // is lent, continue draining at low frequency even after unplug.
+            if (retry >= 15u && !lent) return;
+            IOSleep(retry >= 15u ? 500 : 50);
             IOLockLock(gDp.lock);
         }
         // An unplug/replug or new user request may have arrived during the callback.
@@ -1573,10 +1771,93 @@ static void processWork() {
     dispatchHotplugUnlocked(pending);
 }
 
+// Idle -> armed (one CG transaction) -> trial -> renewed while its owner is
+// in the foreground. Poll only during a lease. Expiry is not a userspace timer.
+static void cancelLeaseLocked() {
+    const bool reset = DpScanout::Quad::panel.owned || gDp.exclusive >= 2;
+    gDp.exclusive = 0;
+    if (!reset) return;
+    gDp.retrainReq = gDp.workPending = true;
+    IOLockWakeup(gDp.lock, &gDp.workPending, false);
+}
+
+static bool leaseExpired(uint64_t now) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(now - gDp.renewed, &ns);
+    return ns >= 15000000000ull;
+}
+
+static void checkLeaseLocked(uint64_t now) {
+    if (!gDp.exclusive) return;
+    bool failed = leaseExpired(now) || !outputWantedLocked() || gDp.retrainReq;
+    if (gDp.exclusive >= 2 && !failed) {
+        if (gDp.stage != 5 || !DpScanout::Quad::panel.owned || !DpPhy::gPhy.linkClkOn ||
+            !DpPhy::gPhy.pixelClkOn || !DpScanout::isActive() || DpScanout::isStopping()) failed = true;
+        else {
+            const unsigned f = DpScanout::frameCount();
+            if (f != gDp.watchFrame) gDp.stalls = 0;
+            else ++gDp.stalls;
+            gDp.watchFrame = f;
+            failed = gDp.stalls >= 3 || !(rd(kLink+kRegMainlinkReady) & 1) ||
+                     DpScanout::gScanout.dmaErrs ||
+                     (!DpScanout::flushPending() && !DpScanout::Quad::settled());
+        }
+    }
+    if (failed) { gDp.exclusiveError = -148; cancelLeaseLocked(); }
+}
+
+static int dpExclusiveSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    IOLockLock(gDp.lock);
+    const auto token = gDp.hotplugSeq;
+    const auto stream = gDp.streamAttempt;
+    const bool returning = !gDp.exclusive && DpScanout::Quad::panel.owned;
+    int val = returning ? 4 : gDp.exclusive;
+    IOLockUnlock(gDp.lock);
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    IOLockLock(gDp.lock);
+    int rc = 16;
+    const auto now = mach_absolute_time();
+    if (token == gDp.hotplugSeq && stream == gDp.streamAttempt) {
+        if (!val) { cancelLeaseLocked(); rc = 0; }
+        else if (gDp.stage == 5 && gDp.activeModeValid && !gDp.bistWanted && !gDp.bistActive &&
+                 outputWantedLocked() && !gDp.retrainReq && !gDp.workPending && !gDp.legacyPorch &&
+                 DpScanout::isActive() && !DpScanout::isStopping() &&
+                 canCompress(gDp.trainedLanes, gDp.trainedRateMbps)) {
+            const auto &m = gDp.activeMode;
+            const bool arm = val == 1 && !gDp.exclusive && m.h_active == 3840 && m.v_active == 2160 &&
+                             m.refresh_hz == 60 && gDp.desktopLatched && !DpScanout::Quad::panel.restoreFailed;
+            const bool keep = val == 3 && gDp.exclusive >= 2 && !leaseExpired(now) &&
+                              DpScanout::Quad::panel.owned && gDp.desktopLatched && gDp.fecConfirmed;
+            if (arm && !compressionStillPresent()) {
+                gDp.exclusiveError = -149; // receiver changed since the modes were published
+            } else if (arm || keep) {
+                gDp.exclusive = val;
+                gDp.renewed = now;
+                gDp.exclusiveError = 0;
+                IOLockWakeup(gDp.lock, &gDp.workPending, false);
+                rc = 0;
+            }
+        }
+    }
+    IOLockUnlock(gDp.lock);
+    return rc;
+}
+
 static void dpWorker(void *, wait_result_t) {
     for (;;) {
         IOLockLock(gDp.lock);
-        while (!gDp.workPending) IOLockSleep(gDp.lock, &gDp.workPending, THREAD_UNINT);
+        while (!gDp.workPending) {
+            if (!gDp.exclusive && !DpScanout::Quad::panel.owned)
+                IOLockSleep(gDp.lock, &gDp.workPending, THREAD_UNINT);
+            else {
+                IOLockUnlock(gDp.lock);
+                IOSleep(100);
+                IOLockLock(gDp.lock);
+                if (!gDp.exclusive && DpScanout::Quad::panel.owned) cancelLeaseLocked();
+                else checkLeaseLocked(mach_absolute_time());
+            }
+        }
         IOLockUnlock(gDp.lock);
         processWork();
     }
@@ -1614,19 +1895,37 @@ static int dpPowerSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req 
 // Cached only; reading this sysctl must never touch an unclocked controller
 // or initiate AUX transfers during a mode switch.
 static int dpReceiverSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
-    char buf[640];
+    char buf[768];
     IOLockLock(gDp.lock);
     const auto &rx = gDp.rx;
+    const auto &c = rx.trained.dscRc ? rx.trained : rx.early;
+    const char *why = compressionBlocker(gDp.trainedLanes, gDp.trainedRateMbps);
+    auto hex = [](const CompressionCaps &sample, char (&out)[33]) {
+        constexpr char digits[] = "0123456789abcdef";
+        for (unsigned i = 0; i < 16; ++i) {
+            out[i*2] = digits[sample.dsc[i] >> 4];
+            out[i*2+1] = digits[sample.dsc[i] & 15];
+        }
+        out[32] = 0;
+    };
+    char early[33], trained[33];
+    hex(rx.early, early);
+    hex(rx.trained, trained);
     snprintf(buf, sizeof(buf),
              "rx=(base=%02x.%02x.%02x ri=%02x ext=%02x.%02x.%02x.%02x rc=%d used=%u tps4=%u hbr3err=%d) "
              "compression=(dsc=%u rc=%d rev=%u.%u slices=%02x.%02x width=%u fmt=%02x depth=%02x blk=%02x "
-             "throughput=%02x linebuf=%02x fec=%u fecRc=%d) modes=(vic118=%u rgbMaxKHz=%u qhdQuirk=%u)",
+             "throughput=%02x linebuf=%02x fec=%u fecRc=%d) modes=(vic118=%u rgbMaxKHz=%u qhdQuirk=%u) exclusive=(ready=%u state=%d err=%d fec=%u quad=%u panelFail=%u) "
+             "probe=(len=%u id=%08x block=%s early=%d:%s/%d:%02x trained=%d:%s/%d:%02x)",
              rx.base[0], rx.base[1], rx.base[2], rx.base[14], rx.ext[0], rx.ext[1], rx.ext[2], rx.ext[3],
              rx.extRc, unsigned(rx.extended), unsigned(sinkSupportsTps4()), rx.hbr3Error,
-             rx.dsc[0] & 1u, rx.dscRc, rx.dsc[1] & 15u, unsigned(rx.dsc[1] >> 4), rx.dsc[4], rx.dsc[13],
-             rx.dsc[12] * 320u, rx.dsc[9], rx.dsc[10], rx.dsc[6], rx.dsc[11], rx.dsc[5],
-             rx.fec & 1u, rx.fecRc, unsigned(gDp.vic118), maxPclkForLinkKhz(gDp.trainedLanes, gDp.trainedRateMbps),
-             unsigned(gDp.qhdQuirk));
+             c.dsc[0] & 1u, c.dscRc, c.dsc[1] & 15u, unsigned(c.dsc[1] >> 4), c.dsc[4], c.dsc[13],
+             c.dsc[12] * 320u, c.dsc[9], c.dsc[10], c.dsc[6], c.dsc[11], c.dsc[5],
+             c.fec & 1u, c.fecRc, unsigned(gDp.vic118), maxPclkForLinkKhz(gDp.trainedLanes, gDp.trainedRateMbps),
+             unsigned(gDp.qhdQuirk), unsigned(!why),
+             gDp.exclusive, gDp.exclusiveError, unsigned(gDp.fecConfirmed), unsigned(DpScanout::gScanout.quad),
+             unsigned(DpScanout::Quad::panel.restoreFailed), gDp.edidLen, edidFingerprint(), why ? why : "none",
+             rx.early.dscRc, early, rx.early.fecRc, rx.early.fec,
+             rx.trained.dscRc, trained, rx.trained.fecRc, rx.trained.fec);
     IOLockUnlock(gDp.lock);
     return sysctl_handle_string(oid, buf, sizeof(buf), req);
 }
@@ -1642,9 +1941,10 @@ static int dpStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req
     const uint32_t underruns = tb710fu_ext_underruns(&armed) - gDp.underrunBase;
     const bool wide = gDp.stage == 5 && !gDp.bistActive && DpScanout::isActive() &&
                       !DpScanout::gScanout.dock;
-    DpPhy::readAuxDbg(&phyPd, &phyOv, &phyMd, &phyTc, &auxCbcr, &linkDiv);
+    if (!gDp.usbParked && DpPhy::gPhy.auxReady)
+        DpPhy::readAuxDbg(&phyPd, &phyOv, &phyMd, &phyTc, &auxCbcr, &linkDiv);
     DpScanout::readHwDiag(dhw);
-    if (gDp.mapped) clkAct = rd(kAhb + kRegClkActive);
+    if (gDp.mapped && !gDp.usbParked) clkAct = rd(kAhb + kRegClkActive);
     snprintf(buf, sizeof(buf),
              "stage=%d err=%d hw=0x%08x alt=(cnt=%u port=%u orient=%u mux=%u svid=0x%04x pin=%u hpd=%u irq=%u) "
              "wcd=(rc=%d err=%x aux=%d usb=%d regs=%02x/%02x/%02x/%02x) "
@@ -1750,6 +2050,7 @@ static int dpLayoutSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req
         DpPhy::gPhy.linkClkOn && DpPhy::gPhy.pixelClkOn && outputWantedLocked() &&
         !gDp.bistActive && !gDp.bistWanted && !gDp.retrainReq && !gDp.workPending &&
         DpScanout::isActive() && !DpScanout::isStopping() && !s.repairing) {
+        if (s.quad) { IOLockUnlock(gDp.lock); return 16; }
         const bool qhd = m.h_active == 2560 && m.v_active == 1440 && m.refresh_hz == 60;
         const bool wide = m.h_active > 2560;
         if ((!wide && !qhd) || (wide && val == 1)) rc = 22;
@@ -2019,6 +2320,7 @@ static void start() {
     if (!gDp.lock) return;
     strlcpy(gDp.mfg, "DPX", sizeof(gDp.mfg));
     strlcpy(gDp.monitorName, "none", sizeof(gDp.monitorName));
+    gDp.usbParked = true; // the CDC supply vote is only legal after yield
     gDp.started = true;
 
     gDpStatusOid.oid_parent = &sysctl__kern_children;
@@ -2038,6 +2340,15 @@ static void start() {
     gDpReceiverOid.oid_fmt = "A";
     gDpReceiverOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gDpReceiverOid);
+
+    gDpExclusiveOid.oid_parent = &sysctl__kern_children;
+    gDpExclusiveOid.oid_number = OID_AUTO;
+    gDpExclusiveOid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_KERN | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gDpExclusiveOid.oid_name = "tb710fu_dp_exclusive";
+    gDpExclusiveOid.oid_handler = dpExclusiveSysctl;
+    gDpExclusiveOid.oid_fmt = "I";
+    gDpExclusiveOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gDpExclusiveOid);
 
     gDpPowerOid.oid_parent = &sysctl__kern_children;
     gDpPowerOid.oid_number = OID_AUTO;
@@ -2266,17 +2577,22 @@ static bool startScanLocked(const Tb710fuDpTiming &mode, uint32_t addr, uint32_t
         gDp.lastErr = -125;
         return false;
     }
+    const bool quad = compressed(mode);
+    if (gDp.fecRequested) {
+        disableCompression();
+        gDp.exclusive = 0;
+    }
     auto attempt = [&](uint32_t rate, bool retrain) {
         gDp.stage = 4;
-        if (retrain || !linkStillLockedLocked()) {
+        if (quad || retrain || !linkStillLockedLocked()) {
             powerDownSourceLocked(true);
-            if (!trainLink(rate, gDp.trainedLanes, gDp.effectiveRev, gDp.enhancedFraming, gDp.tps3Capable)) {
+            if (!trainLink(rate, gDp.trainedLanes, gDp.effectiveRev, gDp.enhancedFraming, gDp.tps3Capable, quad)) {
                 gDp.stage = -4;
                 return false;
             }
         }
         if (!programStreamLocked(mode, false, false)) return false;
-        if (!DpScanout::start(mode, addr, stride, solid, singlePixelDock(mode), layout, legacyPorch))
+        if (!DpScanout::start(mode, addr, stride, solid, singlePixelDock(mode), layout, legacyPorch, quad))
             return failStreamLocked(-127);
         return sendVideoLocked(mode, false);
     };
@@ -2285,9 +2601,15 @@ static bool startScanLocked(const Tb710fuDpTiming &mode, uint32_t addr, uint32_t
     // once, only after a confirmed drain, without invalidating IOAV's list.
     if (gDp.trainedRateMbps != 8100u || gDp.trainedLanes != 4u ||
         (gDp.stage != -4 && !(gDp.stage == -5 && (gDp.lastErr == -123 || gDp.lastErr == -124))) ||
-        DpScanout::isActive() || !modeFitsBudget(mode, 4, 5400)) return false;
+        DpScanout::isActive() || DpScanout::isStopping() || DpScanout::Quad::panel.owned) return false;
+    // CTA-118 never fits HBR2 as RGB888. Retry only this exact validated
+    // four-slice profile with its own TU and FEC, never an arbitrary RGB mode.
+    auto fitsHbr2 = [](const Tb710fuDpTiming &m) {
+        return modeFitsBudget(m, 4, 5400) || (compressed(m) && canCompress(4, 5400));
+    };
+    if (!fitsHbr2(mode) || (quad && (!gDp.exclusive || leaseExpired(mach_absolute_time())))) return false;
     for (unsigned i = 0; i < gDp.modeCount; ++i)
-        if (!modeFitsBudget(gDp.modes[i], 4, 5400)) return false;
+        if (!fitsHbr2(gDp.modes[i])) return false;
     gDp.rx.hbr3Error = gDp.lastErr;
     return attempt(5400, true);
 }
@@ -2299,14 +2621,20 @@ bool tb710fu_dp_dpu_start(const Tb710fuDpTiming *mode, uint32_t iova,
         uint64_t(stride) * mode->v_active > kMaxFrameBytes) return false;
     IOLockLock(gDp.lock);
     const auto &s = DpScanout::gScanout;
+    const bool quad = compressed(*mode);
+    const bool allowed = quad && gDp.exclusive == 1 && !leaseExpired(mach_absolute_time()) &&
+                         !gDp.legacyPorch && !gDp.workPending && DpScanout::isActive() &&
+                         gDp.stage == 5 && gDp.activeMode.h_active == 3840 &&
+                         gDp.activeMode.v_active == 2160 && gDp.activeMode.refresh_hz == 60;
     if (gDp.stage < 4 || !gDp.mapped || gDp.bistWanted || gDp.retrainReq ||
+        (mode->timing_key == 118 && !allowed) ||
         !outputWantedLocked() || !matchesSelection(*mode) ||
-        !modeFitsBudget(*mode, gDp.trainedLanes, gDp.trainedRateMbps)) {
+        (!allowed && !modeFitsBudget(*mode, gDp.trainedLanes, gDp.trainedRateMbps))) {
         IOLockUnlock(gDp.lock);
         return false;
     }
     const bool active = DpScanout::isActive();
-    const bool restore = active && gDp.stage == 5 && gDp.activeModeValid &&
+    const bool restore = active && !s.quad && gDp.stage == 5 && gDp.activeModeValid &&
                          !DpScanout::isStopping() && !s.appliedPattern && s.curIova;
     const auto previous = gDp.activeMode;
     const uint32_t oldAddr = s.curIova, oldStride = s.curStride, oldSafe = s.safeIova;
@@ -2315,6 +2643,17 @@ bool tb710fu_dp_dpu_start(const Tb710fuDpTiming *mode, uint32_t iova,
     const auto oldLayout = DpScanout::layout();
     const bool oldLegacy = s.legacyPorch;
     const bool ok = startScanLocked(*mode, iova, stride, solid_black, active || gDp.dpuRestarting, gDp.legacyPorch);
+    if (quad && ok) {
+        gDp.exclusive = 2;
+        gDp.watchFrame = DpScanout::frameCount();
+        gDp.stalls = 0;
+        gDp.renewed = mach_absolute_time();
+        IOLockWakeup(gDp.lock, &gDp.workPending, false);
+    } else if (quad) {
+        gDp.exclusiveError = gDp.lastErr;
+        cancelLeaseLocked();
+        if (!DpScanout::isActive()) disableCompression();
+    } else if (gDp.exclusive && !s.quad) gDp.exclusive = 0;
     if (!ok && restore && gDp.stage != -6 && !DpScanout::isActive() &&
         outputWantedLocked() && !gDp.retrainReq && !gDp.bistWanted) {
         // Exactly one attempt, without recursively entering the transaction.
@@ -2433,6 +2772,7 @@ bool tb710fu_dp_dpu_stop(void) {
     IOLockLock(DpCtrl::gDp.lock);
     const bool active = DpScanout::isActive();
     const bool ok = DpScanout::stop();
+    if (ok) DpCtrl::gDp.exclusive = 0;
     if (!ok) {
         DpCtrl::gDp.stage = -6;
         DpCtrl::gDp.lastErr = -125;
@@ -2480,6 +2820,17 @@ void tb710fu_dp_note_power(const char *event) {
         return;
     }
     if (pluggedLocked()) recordPowerLocked(event);
+    IOLockUnlock(gDp.lock);
+}
+
+void tb710fu_dp_exit_exclusive(void) {
+    using namespace DpCtrl;
+    if (!gDp.lock) return;
+    IOLockLock(gDp.lock);
+    if (gDp.exclusive || DpScanout::Quad::panel.owned) {
+        cancelLeaseLocked();
+        if (DpScanout::Quad::panel.owned && DpScanout::stop()) stopSourceLocked();
+    }
     IOLockUnlock(gDp.lock);
 }
 

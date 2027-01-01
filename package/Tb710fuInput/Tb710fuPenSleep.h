@@ -47,11 +47,14 @@ struct Tb710fuPenSleep {
         return true;
     }
 
-    bool end(End cause = Cancelled) {
-        if (!__atomic_exchange_n(&untilNs, 0ull, __ATOMIC_ACQ_REL)) return false;
+    bool endIfCurrent(uint64_t expected, End cause) {
+        if (!expected || !__atomic_compare_exchange_n(&untilNs, &expected, 0ull, false,
+                                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return false;
         count(ended[cause]);
         return true;
     }
+
+    bool end(End cause = Cancelled) { return endIfCurrent(token(), cause); }
 
     bool timeout(uint64_t now) {
         uint64_t t = token();
@@ -72,7 +75,8 @@ struct Tb710fuPenSleep {
         // different format, or a previous owner awaiting close must pass.
         if (!id || now >= t || __atomic_load_n(&holding, __ATOMIC_ACQUIRE) != t ||
             id != owner() || !reason ||
-            strcmp(reason, "kIOHIDSystemActivityTickle nxEvent: 0x5230000")) return false;
+            strcmp(reason, "kIOHIDSystemActivityTickle nxEvent: 0x5230000") ||
+            token() != t) return false;
         count(tickles);
         return true;
     }

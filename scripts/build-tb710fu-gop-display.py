@@ -276,6 +276,8 @@ extern "C" void tb710fu_dpu_ubwc_try_mark_written(unsigned,uint64_t,uint32_t,uin
 extern "C" int tb710fu_panel_fit_inset(uint32_t x, uint32_t y);
 extern "C" uint32_t tb710fu_dpu_ubwc_static_ctrl(void);
 extern "C" void tb710fu_dpu_ubwc_note_flip(bool,uint32_t);
+extern "C" bool tb710fu_panel_flip_enter(void);
+extern "C" void tb710fu_panel_flip_leave(void);
 struct NativeAdrenoSurfaceFenceInfo {{uint32_t global_submitted,global_retired,ring_done[2],surf_target[2],recovery_epoch,detail_state,flags;}};
 extern "C" bool native_adreno_surface_fence(uint64_t,uint64_t,uint64_t,NativeAdrenoSurfaceFenceInfo *) __attribute__((weak_import));
 extern "C" void native_adreno_register_display_wake(void (*)(void *),void *) __attribute__((weak_import));
@@ -1517,6 +1519,8 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        tbUbwcActive=false;\n'
          '    }\n'
          '    void flip(uint32_t iova,uint32_t stride,uint32_t sx=0,uint32_t sy=0,uint32_t sw=0,uint32_t sh=0,int slotIdx=-1) {\n'
+         '        // The external-only lease owns the panel pipes until CTL4 drains.\n'
+         '        if(!tb710fu_panel_flip_enter())return;\n'
          '        // Snapshot both dual-DSI INTF frame counters before CTL_FLUSH so latch\n'
          '        // completion proves both DSI0 (left) and DSI1 (right) stepped past this flip.\n'
          '        tbFlipFrame[0]=mdp[0x350acu/4u];\n'
@@ -1562,6 +1566,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        __asm__ volatile("dsb sy" ::: "memory");\n'
          '        for(unsigned c=0;c<tbDirectCtlCount;++c) mdp[tbDirectCtlFlush[c]/4u]=tbDirectFlushMask;\n'
          '        __asm__ volatile("dsb sy" ::: "memory");\n'
+         '        tb710fu_panel_flip_leave();\n'
          '    }\n'
          '    static void tbCountTransform(unsigned kind, bool handoff, uint32_t flags,\n'
          '                                 const uint32_t src[4], const uint32_t dst[4]) {\n'

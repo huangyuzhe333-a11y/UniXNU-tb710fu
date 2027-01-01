@@ -23,23 +23,16 @@ struct Tb710fuPanelPower {
     template <typename Send, typename Quiet, typename Start>
     unsigned resume(Send send, Quiet quiet, Start start) {
         if (!pendingOn) return 0u;
-        // Calls can come from both the power notifier and the key thread.
-        // Retry a timeout once. The next caller can still retry a failed wake.
+        // The DSI sender bounds its own retries. If the timing engines
+        // needed Display On to start, verify them once more afterwards.
         if (!sleeping) quiet(true);
-        // A DCS acknowledgement alone cannot prove that both DPU timing
-        // engines are fetching frames. Leave the entire wake retryable.
-        const bool running = start();
-        unsigned rc = send(0x29u);
-        if (rc == 5u) rc = send(0x29u);
+        bool running = start();
+        const unsigned rc = send(0x29u);
+        if (!running && rc == 1u) running = start();
         pendingOn = !running || rc != 1u;
         sleeping = false;
         quiet(false);
         return rc;
-    }
-
-    template <typename Send, typename Quiet>
-    unsigned resume(Send send, Quiet quiet) {
-        return resume(send, quiet, [] { return true; });
     }
 };
 

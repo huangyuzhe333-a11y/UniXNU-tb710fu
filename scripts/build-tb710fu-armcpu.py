@@ -92,7 +92,8 @@ def transform_armcpu(text):
          'extern "C" __attribute__((weak)) volatile uint32_t native_legacy_panel_off;\n'
          'extern "C" __attribute__((weak)) volatile uint32_t native_external_display_active = 0;\n'
          'extern "C" __attribute__((weak)) volatile uint32_t sheng_system_sleeping = 0;\n'
-         'extern "C" bool sheng_sched_has_active_gpu_render (void);'),
+         'extern "C" bool sheng_sched_has_active_gpu_render (void);\n'
+         'extern "C" bool tb710fu_balanced_idle_guard (void);'),
         # Enable PSCI CPU_SUSPEND adaptive idle core power-down by default
         # (mode 2: panel-off + bright-screen adaptive idle suppressed during active GPU render;
         # pass armcpu-psci-idle=0 to disable) without consuming boot-args bytes.
@@ -137,12 +138,9 @@ def transform_armcpu(text):
          '    }\n'
          '    if (count >= 2) { --count; }\n'
          '  }'),
-        # Allow idle secondary cores (cpu1..cpu5) to enter PSCI CPU_SUSPEND (C4) under
-        # bright-screen adaptive mode (mode 2) whenever GPU is not under heavy 3D load,
-        # bypassing the 8 ms bright-streak gate (unreachable on a 144 Hz / 6.94 ms panel)
-        # while retaining short_streak backoff (<3), timer migration, and debugger-rendezvous
-        # guards. SM8650 APC1 peer cores (Aff1 5/6, cpu3/4) also bypass activeGpu so X4
-        # keeps 3302.4 MHz single-core boost during gaming.
+        # The automatic-mode comparison can restore the pinned bright streak
+        # gate on non-APC1 secondaries. Keep the APC1 exception by Aff1,
+        # real panel-off, other PSCI modes, and the v3 safety checks intact.
         ('  const bool panelOff = (&native_legacy_panel_off != nullptr &&\n'
          '                         __atomic_load_n (&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) && !extDisplayOn;\n'
          '  const bool activeGpu = (&sheng_sched_has_active_gpu_render != nullptr && sheng_sched_has_active_gpu_render ());\n'
@@ -157,7 +155,8 @@ def transform_armcpu(text):
          '                         __atomic_load_n (&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) && !extDisplayOn;\n'
          '  const bool rawGpu = (&sheng_sched_has_active_gpu_render != nullptr && sheng_sched_has_active_gpu_render ());\n'
          '  const bool activeGpu = !apc1Peer && rawGpu;\n'
-         '  const bool effectivePanelOff = panelOff || (mode == ARMCPU_PSCI_MODE_ADAPTIVE && (apc1Peer || !rawGpu));\n'
+         '  const bool effectivePanelOff = panelOff || (mode == ARMCPU_PSCI_MODE_ADAPTIVE &&\n'
+         '                                              (apc1Peer || (!rawGpu && !tb710fu_balanced_idle_guard ())));\n'
          '  const uint32_t parkedMask = __atomic_load_n (&gPsciParkedMask, __ATOMIC_ACQUIRE);\n'
          '  const bool debugSync = debuggerRendezvous ();\n'
          '\n'
@@ -255,8 +254,7 @@ def transform_armcpu(text):
          '}'),
         # Allow optional forced wake SPI and disable periodic virtual timer polling when
         # deep PSCI sleep (gSleepPsciState != 0) is armed with a wake SPI or wake-after timer.
-        # 50 ms discovery, then one 20 ms confirmation only for a candidate.
-        # Both waits use WFI. The original wake-after deadline still wins.
+        # In shallow WFI fallback, poll PON/Hall at 5 Hz (200 ms) instead of 10 Hz.
         ('  if (!armcpu_sleep_armed (keep) && wakeAt == ARMCPU_SLEEP_NEVER) {\n'
          '    st.unarmed = st.unarmed + 1;\n'
          '    st.last_reason = ArmcpuWakeNone;\n'
@@ -271,7 +269,7 @@ def transform_armcpu(text):
          '  }\n'
          '  const bool deepArmed = (__atomic_load_n (&gSleepPsciState, __ATOMIC_ACQUIRE) != 0u) &&\n'
          '                         (armcpu_sleep_armed (keep) || wakeAt != ARMCPU_SLEEP_NEVER);\n'
-         '  const uint64_t tickTicks = (!deepArmed && board && board->should_wake) ? (gCounterHz / 20u) : 0;\n'
+         '  const uint64_t tickTicks = (!deepArmed && board && board->should_wake) ? (gCounterHz / 5u) : 0;\n'
          '  if (!armcpu_sleep_armed (keep) && wakeAt == ARMCPU_SLEEP_NEVER && tickTicks == 0) {\n'
          '    st.unarmed = st.unarmed + 1;\n'
          '    st.last_reason = ArmcpuWakeNone;\n'
@@ -279,8 +277,7 @@ def transform_armcpu(text):
          '    return;\n'
          '  }'),
         ('        board->tick ();',
-         '        if (board->should_wake (kVirtualTimerPpi)) { reason = ArmcpuWakeSource; }\n'
-         '        else if (tb710fu_pon_confirm_pending ()) { tickAt = counter () + gCounterHz / 50u; }'),
+         '        if (board->should_wake (kVirtualTimerPpi)) { reason = ArmcpuWakeSource; }'),
         ('      if (event == ArmcpuTimerWake) {',
          '      if (reason == ArmcpuWakeSource) { break; }\n'
          '      if (event == ArmcpuTimerWake) {'),
@@ -300,7 +297,6 @@ def transform_armcpu(text):
             '#include <IOKit/IOCPU.h>\n',
             '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
             '#include "ArmGicLpi.h"\n'
-            'extern "C" bool tb710fu_pon_confirm_pending (void);\n'
             '#include <IOKit/IOCPU.h>\n',
         ),
         (

@@ -74,6 +74,9 @@ void     tb710fu_ext_display_stats(uint32_t out[23]);
 void     tb710fu_ext_display_publish_dt(void);
 bool     tb710fu_ext_display_connected(void);
 void     tb710fu_gop_note_ext_hotplug(void);
+/* DP lock -> panel lock. An owner must release only after CTL4 is idle. */
+bool     tb710fu_gop_lend_panel(bool acquire);
+void     tb710fu_dp_exit_exclusive(void);
 
 #ifdef __cplusplus
 }

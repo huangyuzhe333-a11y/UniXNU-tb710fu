@@ -11,28 +11,29 @@
  */
 
 #include <cassert>
-#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <map>
-#include <string>
-#include <vector>
+#include <cerrno>
 
+// MinGW lacks the BSD string API provided by the target SDK.
 #if defined(_WIN32) && !defined(__CYGWIN__)
-// MinGW lacks the BSD routine provided by the target kernel.
-static size_t strlcpy(char *dst, const char *src, size_t capacity) {
-    const auto len = std::strlen(src);
+static size_t dp_host_strlcpy(char *dst, const char *src, size_t capacity) {
+    const size_t length = std::strlen(src);
     if (capacity) {
-        const auto n = len < capacity ? len : capacity - 1;
+        const size_t n = length < capacity ? length : capacity - 1;
         std::memcpy(dst, src, n);
         dst[n] = 0;
     }
-    return len;
+    return length;
 }
+#define strlcpy dp_host_strlcpy
 #endif
+#include <map>
+#include <string>
+#include <vector>
 
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
@@ -131,7 +132,8 @@ struct Stimulus {
     // Model latched topology separately from the software-visible shadow registers.
     unsigned holdMask, latchedMerge, latchedRight, dropEventPulse;
     unsigned failedLinks, eqSource, eqSink;
-    bool rejectPatternOff;
+    bool rejectPatternOff, noFec, noLend, lent, floatStatus, lostCaps;
+    unsigned drainRetries, supplyOn, supplyOff;
     bool diag;
     unsigned diagReads, post, fault;
 } bus;
@@ -153,7 +155,9 @@ static void onWrite() {
         // Six bytes of lane/alignment status, or one byte of SINK_STATUS.
         if (data == 0x500 || !data) {
             if (!data) ++bus.reads205;
-            bus.fifo = data ? 0x77u : 1u;
+            bus.fifo = data ? 0x77u : (bus.noFec && (ml & (1u << 12)) ? 0u : 1u);
+            if (!data && (ml & (1u << 12)) && bus.floatStatus) bus.fifo = 0xff;
+            if (!data && state == 0x80 && bus.lostCaps) bus.fifo = 0;
             mmio32(dp + 0x20) = (!data && bus.fail205) ? 0u : 8u;
         }
     }
@@ -220,7 +224,10 @@ static void delay(unsigned us) {
 }
 } // namespace Wire
 
+static void releaseTestMappings();
+
 static void initFakeRegions() {
+    releaseTestMappings();
     gRegions.clear();
     Wire::bus = {};
     gWcdWrites.clear();
@@ -277,7 +284,8 @@ OSObject::~OSObject() {}
 void OSObject::free() {}
 const OSMetaClass *OSObject::getMetaClass() const { return nullptr; }
 void OSObject::retain() const {}
-void OSObject::release() const {}
+// The host MMIO descriptors and maps have a single owner each.
+void OSObject::release() const { delete this; }
 
 void *IOMemoryMap::getVirtualAddress() {
     return static_cast<FakeMemMap *>(this)->va;
@@ -339,7 +347,14 @@ void IODelay(unsigned int us) {
         }
     }
 }
-void IOSleep(unsigned int ms) { IODelay(ms * 1000u); }
+void IOSleep(unsigned int ms) {
+    if (Wire::bus.stalledFlush && Wire::bus.lent && ms >= 50) {
+        assert(!mmio32(0xae01000+0x150e8));
+        if (++Wire::bus.drainRetries == 17) Wire::bus.stalledFlush = false;
+        assert(Wire::bus.drainRetries <= 17);
+    }
+    IODelay(ms * 1000u);
+}
 void *IOMalloc(size_t n) { return std::calloc(1, n); }
 void IOFree(void *p, size_t) { std::free(p); }
 void *IOMallocData(size_t n) { return std::calloc(1, n); }
@@ -383,6 +398,22 @@ struct { bool ready; } state = {false};
 /* Kernel hooks used by Tb710fuDp*.h */
 #include "Tb710fuDpApi.h"
 static Tb710fuDpIrq top0;
+extern "C" bool tb710fu_gop_lend_panel(bool acquire) {
+    auto &bus = Wire::bus;
+    assert(bus.lent != acquire);
+    if (acquire && bus.noLend) return false;
+    // Device model: two DSI timing engines, concurrent DP and DSI is invalid here.
+    constexpr uint64_t base = 0xae01000;
+    assert(!(mmio32(base+0x34000) & 1u));
+    assert(mmio32(base+0x150e8)==15);
+    for (auto off : {0x35000,0x36000}) {
+        assert(mmio32(base+off) == unsigned(acquire));
+        mmio32(base+off) = mmio32(base+off+0x26c) = !acquire;
+    }
+    if (!acquire) mmio32(base+0x15018) = 0;
+    bus.lent = acquire;
+    return true;
+}
 extern "C" uint32_t tb710fu_ext_vblank_count() { return top0.blanks; }
 extern "C" uint32_t tb710fu_ext_underruns(bool *armed) {
     if (armed) *armed = gExtVblankEnabled;
@@ -458,8 +489,30 @@ uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count
 
 /* ---- Include the REAL production headers under test ---------------------- */
 #include "Tb710fuDp.h"
+#include "Tb710fuOtgDetach.h"
+#include "Tb710fuPower/QcomUcsi.h"
 
-extern "C" bool tb710fu_cdc_usb3_supply(int) { return true; }
+// Production keeps these mappings for the lifetime of the controller. The
+// host replaces the backing register regions between scenarios instead.
+static void releaseTestMappings() {
+    auto &phy = DpPhy::gPhy;
+    unmapMmio(phy.qmp);
+    unmapMmio(phy.gccUsb);
+    unmapMmio(phy.gccPhy);
+    unmapMmio(phy.dispCc);
+    unmapMmio(DpScanout::gScanout.dpu);
+    unmapMmio(DpCtrl::gDp.dp);
+    unmapMmio(Wcd939x::gWcd.i2c);
+    phy.mapped = DpScanout::gScanout.mapped = false;
+    DpCtrl::gDp.mapped = Wcd939x::gWcd.mapped = false;
+}
+
+extern "C" bool tb710fu_cdc_usb3_supply(int on) {
+    assert(!Usb3Phy::state.ready && !Wire::bus.lent);
+    if (on) ++Wire::bus.supplyOn;
+    else ++Wire::bus.supplyOff;
+    return true;
+}
 extern "C" uint32_t tb710fu_qup1_vote_update(uint32_t, uint32_t) { return 0u; }
 extern "C" int tb710fu_geni_prepare(Tb710fuGeni *, const Tb710fuGeniIo *, uint8_t, int) { return 0; }
 extern "C" int tb710fu_geni_write(Tb710fuGeni *geni, const uint8_t *buf, uint32_t len) {
@@ -1457,25 +1510,25 @@ static void testExtendedReceiver() {
                 mask |= 1; memcpy(buf, ext, size); return extCount;
             }
             if (addr == 0x60) {
-                assert(size == 16 && !(mask & 6));
+                assert(size == 16 && (mask & 6) == 4);
                 mask |= 2; buf[0] = 1; buf[1] = 0x21; buf[4] = 0xb;
                 buf[9] = 1; buf[10] = 2; buf[12] = 8;
                 return dscCount;
             }
-            assert(addr == 0x90 && size == 1 && (mask & 6) == 2);
+            assert(addr == 0x90 && size == 1 && !(mask & 6));
             mask |= 4; *buf = 1; return fecCount;
         });
     };
     probe(0x12,0x81);
     assert(mask == 7 && rx.extended && rx.base[0] == 0x12 && rx.base[14] == 0x81);
-    assert(!memcmp(ext,d.dpcd,16) && sinkSupportsTps4() && rx.dsc[0] && rx.fec);
+    assert(!memcmp(ext,d.dpcd,16) && sinkSupportsTps4() && rx.early.dsc[0] && rx.early.fec);
     assert(trainingDelayUs(true) == 1000 && trainingDelayUs(false) == 12000);
     assert(!dpReceiverSysctl(nullptr,nullptr,0,nullptr));
     assert(lastSysctl.find("ri=81 ext=14.1e.c4.80 rc=16 used=1 tps4=1") != std::string::npos);
     assert(lastSysctl.find("dsc=1 rc=16 rev=1.2 slices=0b.00 width=2560") != std::string::npos);
     assert(lastSysctl.find("fec=1 fecRc=1") != std::string::npos);
     probe(0x12,0x01);
-    assert(!mask && !rx.extended && !rx.fec && !rx.dsc[0] && !rx.extRc && !sinkSupportsTps4());
+    assert(!mask && !rx.extended && !rx.early.fec && !rx.early.dsc[0] && !rx.extRc && !sinkSupportsTps4());
     assert(trainingDelayUs(true) == 4000 && trainingDelayUs(false) == 4000);
     for (int n : {-60, -11, 0, 15}) {
         extCount = n; probe(0x12,0x81);
@@ -1490,10 +1543,10 @@ static void testExtendedReceiver() {
     }
     ext[0] = 0x13; dscCount = 15;
     probe(0x14,0x81);
-    assert(!rx.extended && mask == 7 && !rx.dsc[0] && rx.dscRc < 0 && rx.fec);
+    assert(!rx.extended && mask == 7 && !rx.early.dsc[0] && rx.early.dscRc < 0 && rx.early.fec);
     fecCount = -60; dscCount = 16; probe(0x14,0x00);
-    assert(mask == 6 && !rx.extended && rx.dsc[0] && !rx.fec && rx.fecRc == -60);
-    assert(finishDisconnectHardwareLocked() && !rx.dsc[0] && !rx.fecRc && !d.dpcd[0]);
+    assert(mask == 6 && !rx.extended && rx.early.dsc[0] && !rx.early.fec && rx.early.fecRc == -60);
+    assert(finishDisconnectHardwareLocked() && !rx.early.dsc[0] && !rx.early.fecRc && !d.dpcd[0]);
     IOLockFree(d.lock); d.lock = nullptr;
     printf("[PASS] testExtendedReceiver (02200h, 0060h, 0090h, short/error discard, epoch, delays)\n");
 }
@@ -1535,27 +1588,370 @@ static void testHbr3Fallback() {
     printf("[PASS] testHbr3Fallback (4 lanes TPS4, C/E, training/video downgrade, no unsafe drain)\n");
 }
 
+static int requestLease(int value) {
+    sysctl_req req{&value};
+    return DpCtrl::dpExclusiveSysctl(nullptr,nullptr,0,&req);
+}
+
+// HPD=1 P276MV, stream 7. 13 real IOAV timings before the panel quirk.
+static constexpr uint8_t direct[256] = {
+    0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x31, 0x03, 0xfc, 0x90, 0x00, 0x00, 0x00, 0x00,
+    0x15, 0x23, 0x01, 0x04, 0xb5, 0x3c, 0x22, 0x78, 0x1b, 0x23, 0x25, 0xaf, 0x4e, 0x38, 0xb9, 0x27,
+    0x0b, 0x50, 0x54, 0xa5, 0x4b, 0x00, 0xd1, 0xc0, 0x61, 0x40, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x08, 0xe8, 0x00, 0x30, 0xf2, 0x70, 0x5a, 0x80, 0xb0, 0x58,
+    0x4a, 0x00, 0x55, 0x50, 0x21, 0x00, 0x00, 0x1a, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x30, 0x78, 0xff,
+    0xff, 0x82, 0x01, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xfc, 0x00, 0x50,
+    0x32, 0x37, 0x36, 0x4d, 0x56, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xff,
+    0x00, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x01, 0xe3,
+    0x02, 0x03, 0x3e, 0xf1, 0x23, 0x09, 0x07, 0x07, 0x83, 0x01, 0x00, 0x00, 0x4e, 0x76, 0x61, 0x60,
+    0x5f, 0x01, 0x02, 0x03, 0x04, 0x90, 0x11, 0x12, 0x13, 0x1f, 0x3f, 0xe2, 0x00, 0x7f, 0xe3, 0x05,
+    0xc0, 0x01, 0xe6, 0x06, 0x07, 0x01, 0x8f, 0x8a, 0x00, 0x74, 0x1a, 0x00, 0x00, 0x03, 0x01, 0x30,
+    0x78, 0x00, 0x44, 0x00, 0x00, 0x00, 0x00, 0x78, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6a, 0x5e,
+    0x00, 0xa0, 0xa0, 0xa0, 0x29, 0x50, 0x30, 0x20, 0x35, 0x00, 0x55, 0x50, 0x21, 0x00, 0x00, 0x1a,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x69,
+};
+// Windows DP capture of LHC 90fc: native QHD120 in CTA and a DisplayID
+// extension. This is EDID only, not evidence of the tablet's DSC/FEC DPCD.
+static constexpr uint8_t direct160[384] = {
+    0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x31, 0x03, 0xfc, 0x90, 0x00, 0x00, 0x00, 0x00,
+    0x15, 0x23, 0x01, 0x04, 0xb5, 0x3c, 0x22, 0x78, 0x1b, 0x23, 0x25, 0xaf, 0x4e, 0x38, 0xb9, 0x27,
+    0x0b, 0x50, 0x54, 0xa5, 0x4b, 0x00, 0xd1, 0xc0, 0x61, 0x40, 0x81, 0x80, 0x81, 0xc0, 0xa9, 0xc0,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x08, 0xe8, 0x00, 0x30, 0xf2, 0x70, 0x5a, 0x80, 0xb0, 0x58,
+    0x6a, 0x00, 0x55, 0x50, 0x21, 0x00, 0x00, 0x1a, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x30, 0xa0, 0xff,
+    0xff, 0x95, 0x01, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xfc, 0x00, 0x50,
+    0x32, 0x37, 0x36, 0x4d, 0x56, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xff,
+    0x00, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x02, 0xe2,
+    0x02, 0x03, 0x3d, 0xf1, 0x23, 0x09, 0x07, 0x07, 0x83, 0x01, 0x00, 0x00, 0x4d, 0x01, 0x02, 0x03,
+    0x04, 0x90, 0x11, 0x12, 0x13, 0x1f, 0x3f, 0x5f, 0x61, 0x76, 0xe2, 0x00, 0xff, 0xe3, 0x05, 0xe3,
+    0x01, 0xe6, 0x06, 0x07, 0x01, 0x8f, 0x89, 0x08, 0x74, 0x1a, 0x00, 0x00, 0x03, 0x01, 0x30, 0xa0,
+    0x00, 0x44, 0x00, 0x00, 0x00, 0x00, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd4, 0xbc, 0x00,
+    0xa0, 0xa0, 0xa0, 0x29, 0x50, 0x30, 0x20, 0x35, 0x00, 0x55, 0x50, 0x21, 0x00, 0x00, 0x1a, 0x6a,
+    0x5e, 0x00, 0xa0, 0xa0, 0xa0, 0x29, 0x50, 0x30, 0x20, 0x35, 0x00, 0x55, 0x50, 0x21, 0x00, 0x00,
+    0x1a, 0xa6, 0x53, 0x0a, 0xa0, 0x50, 0x76, 0x25, 0x30, 0x30, 0x20, 0x35, 0x00, 0x55, 0x50, 0x21,
+    0x00, 0x00, 0x1a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x60,
+    0x70, 0x12, 0x79, 0x03, 0x00, 0x03, 0x01, 0x3c, 0x5f, 0xf2, 0x01, 0x04, 0xff, 0x0e, 0x9f, 0x00,
+    0x2f, 0x80, 0x1f, 0x00, 0x6f, 0x08, 0x36, 0x00, 0x02, 0x00, 0x04, 0x00, 0xff, 0x22, 0x02, 0x04,
+    0xff, 0x0e, 0x9f, 0x00, 0x2f, 0x80, 0x1f, 0x00, 0x6f, 0x08, 0x1b, 0x00, 0x02, 0x00, 0x04, 0x00,
+    0x7f, 0x79, 0x00, 0x04, 0x1f, 0x06, 0x9f, 0x00, 0x2f, 0x00, 0x1f, 0x00, 0x37, 0x04, 0x2c, 0x00,
+    0x02, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfb, 0x90,
+};
+// Protocol test vector, not a capability dump from either input.
+static constexpr uint8_t capability[16] = {1,0x21,0,7,8,3,1,0,0,1,2,1,8,0,0,0};
+
+static void testCompressionProbe() {
+    using namespace DpCtrl;
+    initStreamTest();
+    auto &d = gDp;
+    d.dpcd[0] = 0x14; d.dpcd[1] = 0x1e; d.dpcd[2] = 0xc4;
+    d.muxCtrl = 2; d.pinAssignment = 3; d.trainedLanes = 4; d.trainedRateMbps = 8100;
+    unsigned calls = 0, badIndex = 99;
+    int fecValue = 1, dscValue = 1, fecCount = 1, dscCount = 16;
+    auto read = [&](unsigned addr, uint8_t *out, unsigned size) {
+        const bool fec = (calls++ & 1u) == 0;
+        assert(addr == (fec ? 0x90u : 0x60u) && size == (fec ? 1u : 16u));
+        unsigned n = 0;
+        const int rc = readAuxPayload(out, size, true, [&]() -> uint32_t {
+            if (!n++) return 0xffff; // reply word is not byte zero
+            unsigned i = n - 2;
+            const unsigned val = fec ? fecValue : (i ? capability[i] : dscValue);
+            return ((i == badIndex ? i+1 : i) << 16) | (val << 8);
+        });
+        assert(n == size+1); // even a bad index must drain the response
+        return rc < 0 ? rc : (fec ? fecCount : dscCount);
+    };
+    auto check = [&](const char *reason, bool sampled = true) {
+        calls = 0;
+        probeTrainedCompression(read);
+        assert(calls == (sampled ? 2u : 0u));
+        collectModesForLink(d.trainedLanes,d.trainedRateMbps);
+        unsigned high = 0;
+        for (unsigned i = 0; i < d.modeCount; ++i) {
+            const auto &m = d.modes[i];
+            if (m.timing_key == 118) { ++high; assert(!m.preferred && m.refresh_hz == 120); }
+            assert(m.refresh_hz <= 120);
+        }
+        assert(high == unsigned(!reason));
+        assert(d.activeMode.refresh_hz == 60 && d.activeMode.h_active == 3840);
+        assert(!dpReceiverSysctl(nullptr,nullptr,0,nullptr));
+        assert(lastSysctl.find(std::string("block=") + (reason ? reason : "none") + " ") != std::string::npos);
+        assert(lastSysctl.find(reason ? "ready=0" : "ready=1") != std::string::npos);
+        assert(!d.fecRequested && !d.exclusive && !Wire::bus.lent);
+    };
+    for (bool pc : {false,true}) {
+        d.edidLen = pc ? sizeof(direct160) : sizeof(direct);
+        memcpy(d.edidRaw,pc ? direct160 : direct,d.edidLen);
+        parseEdidIdentity(d.edidRaw);
+        for (unsigned start = 0; start < d.edidLen; start += 128) {
+            uint8_t sum = 0;
+            for (unsigned j = 0; j < 128; ++j) sum += d.edidRaw[start+j];
+            assert(!sum);
+        }
+        fecValue = dscValue = 0;
+        d.rx.early = readCompressionCaps(read);
+        check("both-off");
+        fecValue = dscValue = 1;
+        check(nullptr);
+        assert(lastSysctl.find(pc ? "len=384 id=8ef2ac75" : "len=256 id=a3fca3cb") != std::string::npos);
+        assert(lastSysctl.find("early=16:00210007080301000001020108000000/1:00 trained=16:01210007080301000001020108000000/1:01)") != std::string::npos);
+        assert(d.qhdQuirk == !pc);
+        d.rx.early = d.rx.trained; // do not retain or OR in earlier positive bits
+        fecValue = 0; check("fec-off");
+        dscValue = 0; fecValue = 1; check("dsc-off");
+        dscValue = 1; dscCount = 15; check("dsc-read");
+        dscCount = 16; fecCount = -60; check("fec-read");
+        fecCount = 1; fecValue = 255; check("fec-read");
+        fecValue = 1; dscValue = 255; check("dsc-read");
+        dscValue = 1;
+        for (unsigned fault : {0u, 1u, 15u}) {
+            badIndex = fault; check("fifo-index");
+            assert(d.rx.trained.dscRc == -100 && !d.rx.trained.dsc[0]);
+        }
+        badIndex = 99;
+        // A different, checksum-preserving EDID is not either captured profile.
+        ++d.edidRaw[26]; --d.edidRaw[27]; check("edid",false);
+        --d.edidRaw[26]; ++d.edidRaw[27];
+        d.dpcd[5] = 1; check("not-direct",false); d.dpcd[5] = 0;
+        d.dpcd[2] = 0xc2; check("link",false); d.dpcd[2] = 0xc4;
+        d.pinAssignment = 5; check(nullptr);
+        d.pinAssignment = 3;
+    }
+    d.edidLen = 256; check("edid",false); // truncated DisplayID
+    assert(finishDisconnectHardwareLocked() && !d.rx.trained.fecRc && !d.rx.early.dscRc);
+    IOLockFree(d.lock); d.lock = nullptr;
+    printf("[PASS] testCompressionProbe (FEC first, FIFO index, isolated rounds, two EDIDs, fail closed)\n");
+}
+
+static void testOtgDetach() {
+    using namespace OtgDetach;
+    Cable cable = {};
+    QcomUcsi u = {};
+    auto status = [&](uint32_t raw) {
+        uint8_t reply[8] = {};
+        ucsi_put32(reply,raw);
+        ucsi_parse_status(&u,reply,sizeof(reply));
+        assert(u.status_valid && u.status == raw);
+        return cable.update(u.connected != 0);
+    };
+    constexpr uint32_t empty = 0x0e0002a0, polling = 0x0e0002e0;
+    assert(!cable.stillOut(0) && !status(0x807b0800) && !cable.detached);
+    assert(status(0x5804) && cable.detached);
+    const unsigned ticket = cable.epoch;
+    assert(!status(0x5804) && cable.stillOut(ticket));
+    Window w = {};
+    for (unsigned i = 0; i < 10; ++i) assert(!w.observe(empty,polling,true));
+    assert(w.observe(empty,polling,true) && cable.stillOut(ticket));
+    assert(status(0x807b0800) && !cable.stillOut(ticket) && u.partner == 4 && u.usb);
+    assert(status(0x5804) && !cable.stillOut(ticket));
+    assert(!w.observe(empty,polling | 1u,true) && !w.samples);
+    for (unsigned i = 0; i < 10; ++i) assert(!w.observe(empty,polling,true));
+    assert(status(0x807b0800) && !cable.detached);
+    for (unsigned busy : {1u,2u,16u,1u<<31}) {
+        assert(!quiet(empty | busy,polling,true) && !quiet(empty,polling | busy,true));
+        assert(!quiet(empty | busy,polling,false) && !quiet(empty,polling | busy,false));
+    }
+    assert(quiet(empty,0x0e0002b0,true) && quiet(empty,0x0e0002b0,false));
+    assert(!quiet(empty,0x0e0002b2,true) && !quiet(empty,0x8e0002b0,true));
+    for (unsigned pls = 0; pls < 16; ++pls)
+        assert(quiet(empty,0x200 | (pls<<5),true) == (pls == 5 || pls == 7));
+    assert(!quiet(0,polling,true) && !quiet(empty,polling & ~0x200u,true));
+    // Same dock after the captured Device -> Host handoff (both hubs live).
+    assert(!quiet(0xe000e03,0xe001203,true) && !quiet(~0u,~0u,true));
+    printf("[PASS] testOtgDetach (UCSI capture, 100ms window, bounce, PR/PED/CCS/WPR, 16 PLS)\n");
+}
+
+static void testComboHandoff() {
+    using namespace DpCtrl;
+    initStreamTest();
+    auto &d = gDp;
+    auto &bus = Wire::bus;
+    assert(!parkForUsb() && !d.usbParked);
+    assert(finishDisconnectHardwareLocked() && !DpPhy::gPhy.rail);
+    assert(bus.supplyOn == 1 && bus.supplyOff == 1);
+    DpPhy::gPhy.rail = true; // partial bring-up before AUX ready
+    assert(!parkForUsb());
+    DpPhy::gPhy.rail = false;
+    // During CDC ownership HPD may race the host reset. Store the most
+    // recent request without touching an unclocked PHY, then replay once.
+    assert(parkForUsb() && d.usbParked);
+    const auto resets = bus.resets;
+    d.hpdState = 1; d.workPending = true;
+    processWork();
+    assert(!d.workPending && !outputWantedLocked() && bus.resets == resets);
+    assert(!DpPhy::gPhy.auxReady && !d.lock->locked && bus.supplyOn == 1);
+    Usb3Phy::state.ready = true;
+    resumeAfterUsb();
+    assert(d.workPending && d.retrainReq && outputWantedLocked());
+    d.workPending = d.retrainReq = false;
+    resumeAfterUsb();
+    assert(!d.workPending);
+    // The active SS host owns LDOG3. No common reset and no extra vote.
+    assert(DpPhy::initAux(true,false) && DpPhy::gPhy.reverse);
+    assert(!parkForUsb() && finishDisconnectHardwareLocked() && parkForUsb());
+    assert(bus.supplyOn == 1 && bus.supplyOff == 1 && !DpPhy::gPhy.rail);
+    d.hpdState = 0; d.workPending = true;
+    processWork();
+    Usb3Phy::state.ready = false;
+    resumeAfterUsb();
+    assert(!d.workPending && !d.usbParked);
+    // No stale vote when the next cable needs DP-only power.
+    assert(DpPhy::initAux(false,true) && !DpPhy::gPhy.reverse);
+    DpPhy::powerOff(true);
+    assert(bus.supplyOn == 2 && bus.supplyOff == 1 && !parkForUsb());
+    assert(finishDisconnectHardwareLocked() && parkForUsb() && bus.supplyOff == 2);
+    IOLockFree(d.lock); d.lock = nullptr;
+    printf("[PASS] testComboHandoff (deferred HPD, USB3 shared power, CDC park, DP-only reacquire)\n");
+}
+
+static void testDscProfile() {
+    assert(DpDsc::supported(capability));
+    for (unsigned field : {0,1,4,6,9,10,11,12}) {
+        uint8_t bytes[16]; memcpy(bytes,capability,16); bytes[field] = 0;
+        assert(!DpDsc::supported(bytes));
+    }
+    uint32_t pps[22], ecc[6];
+    DpDsc::packet(pps,ecc);
+    assert(pps[0] == 0x89000012 && pps[1] == 0x70088030 && pps[2] == 0x6c00000f);
+    assert(pps[3] == 0xc003c003 && pps[4] == 0x58030002 && pps[10] == 0x330b0b06);
+    assert(DpDsc::parity(0x10)==0x23 && DpDsc::parity(0x7f)==0xa2);
+    assert(!DpScanout::Quad::panel.owned);
+    printf("[PASS] testDscProfile (four slices, DSC1.2 RGB, header ECC, full picture)\n");
+}
+
+static void testExclusive() {
+    using namespace DpCtrl;
+    constexpr uint64_t mdp = 0xae01000, link = Wire::dp+0x1000, p0 = Wire::dp+0x2000;
+    auto &d = gDp;
+    auto &bus = Wire::bus;
+    uint32_t pps[22], ecc[6];
+    DpDsc::packet(pps,ecc);
+    for (unsigned trial = 0; trial < 19; ++trial) {
+        const unsigned rate = trial & 1 ? 8100 : 5400;
+        initStreamTest();
+        assert(finishDisconnectHardwareLocked() && DpPhy::initAux(false,true));
+        bus.train = true;
+        d.dpcd[0] = 0x14; d.dpcd[1] = rate / 270; d.dpcd[2] = 0xc4; d.dpcd[3] = 0x80;
+        d.muxCtrl = 2; d.pinAssignment = 3;
+        assert(trainBestLinkLocked(true,false));
+        d.stage = 4;
+        const bool pc = trial >= 13;
+        d.edidLen = pc ? sizeof(direct160) : sizeof(direct);
+        memcpy(d.edidRaw,pc ? direct160 : direct,d.edidLen);
+        parseEdidIdentity(d.edidRaw);
+        auto &c = d.rx.trained;
+        c.dscRc = 16; c.fecRc = 1; memcpy(c.dsc,capability,16);
+        collectModesForLink(4,rate);
+        const unsigned baseCount = pc ? 13u : 14u;
+        assert(d.modeCount == baseCount && !canCompress(4,rate));
+        c.fec = 1;
+        collectModesForLink(4,rate);
+        assert(d.modeCount == baseCount+1 && d.qhdQuirk == !pc);
+        const auto old = d.activeMode, high = d.modes[baseCount];
+        assert(high.timing_key == 118 && !high.preferred);
+        assert(old.refresh_hz==60 && !canCompress(2,rate) && !canCompress(4,2700));
+        assert(tb710fu_dp_dpu_start(&old,0x26000000,15360,false));
+        assert(requestLease(1)!=0);
+        assert(tb710fu_dp_dpu_flip(0x28000000,15360,3840,2160,false,nullptr,true));
+        assert(tb710fu_dp_dpu_confirm(&old,nullptr));
+        assert(!tb710fu_dp_dpu_start(&high,0x26000000,15360,true));
+        if (trial == 18) {
+            bus.lostCaps = true;
+            assert(requestLease(1)!=0 && !d.exclusive && !bus.lent && !d.fecRequested);
+            assert(sameTiming(d.activeMode,old) && d.desktopLatched);
+            bus.lostCaps = false;
+        }
+        assert(requestLease(3)!=0 && requestLease(1)==0 && requestLease(1)!=0);
+        mmio32(mdp+0x150e8) = 15;
+        mmio32(mdp+0x44004) = 0x07d00320;
+        mmio32(mdp+0x80134) = 0x07d00640;
+        mmio32(mdp+0x80f04) = 0x1801;
+        mmio32(mdp+0x35000) = mmio32(mdp+0x36000) = 1;
+        mmio32(link+0x200) = 0xaabbccdd;
+        if (trial==2) bus.noFec = true;
+        if (trial==15) bus.failedLinks = bus.clockedPulses + 1;
+        if (trial==16) bus.floatStatus = true;
+        if (trial==17) bus.dropEventPulse = bus.pulses + 1;
+        if (trial==3) mmio32(mdp+0x160f4) = 8;
+        if (trial==4) bus.noLend = true;
+        if (trial==12) mmio32(mdp+0x15070) = 0x20; // DMA3 staged with stale FETCH
+        if (trial==5) {
+            checkLeaseLocked(d.renewed+15000000000ull);
+            assert(!d.exclusive && !d.workPending);
+            continue;
+        }
+        bus.frameUs = 8333;
+        const bool ok = tb710fu_dp_dpu_start(&high,0x26000000,15360,true);
+        if (trial==15 || trial==17) {
+            assert(ok && d.trainedRateMbps == 5400 && d.trainedLanes == 4);
+            assert(d.rx.hbr3Error == (trial==15 ? -110 : -123));
+            assert(!bus.droppedLive && bus.lent && d.fecConfirmed);
+        }
+        if ((trial>=2 && trial<=4) || trial==12 || trial==16) {
+            assert(!ok && !d.exclusive && d.rollbacks==1 && sameTiming(d.activeMode,old));
+            assert(d.exclusiveError==((trial==2 || trial==16) ? -142 : -127));
+        } else {
+            assert(ok && d.exclusive==2 && bus.lent && d.fecConfirmed && !d.desktopLatched);
+            assert(!parkForUsb() && !d.usbParked && bus.lent);
+            assert(requestLease(3)!=0 && mmio32(mdp+0x190e8)==15 && !mmio32(mdp+0x150e8));
+            assert(mmio32(link+0x4c)==52 && mmio32(link+0x30)==(d.trainedRateMbps==5400 ? 0x001f001eu : 0x002b0014u));
+            assert(mmio32(p0+0x84)==639 && mmio32(p0+0x7c)==0x30109 && mmio32(link+0x180)==0x03c02861);
+            assert(mmio32(mdp+0x34064)==((919u<<16)|280) && mmio32(mdp+0x34068)==mmio32(mdp+0x34064));
+            for (unsigned i = 0; i < 22; ++i) assert(mmio32(link+0x1a8+4*i)==pps[i]);
+            assert(mmio32(link+0x200)==0xaabbccdd);
+            assert(tb710fu_dp_dpu_flip(0x2a000000,15360,3840,2160,false,nullptr,true));
+            assert(tb710fu_dp_dpu_confirm(&high,nullptr) && !requestLease(3));
+            for (unsigned i = 0; i < 4; ++i) {
+                auto dma = mdp+0x28000+0x2000*i;
+                assert(mmio32(dma+0x14)==0x2a000000 && mmio32(dma+8)==i*960);
+                assert(mmio32(mdp+0x80134+0x1000*(i/2)+0x100*(i%2))==0x08700780);
+            }
+            IODelay(9000);
+            checkLeaseLocked(d.renewed+100000000ull);
+            assert(d.exclusive==3 && !d.workPending && !d.stalls);
+            if (trial==8) {
+                d.hpdState=0;
+                bus.stalledFlush=true;
+                processWork();
+                assert(bus.drainRetries==17 && !DpScanout::isActive());
+            } else if (trial==9) {
+                for (unsigned i = 1; i <= 3; ++i) checkLeaseLocked(d.renewed+i*100000000ull);
+                assert(!d.exclusive && d.retrainReq && d.workPending && bus.lent);
+                assert(finishDisconnectHardwareLocked());
+            } else if (trial==10) {
+                tb710fu_dp_exit_exclusive();
+                assert(!bus.lent && d.workPending && !DpScanout::isActive());
+            } else if (trial==11) {
+                assert(!requestLease(0) && d.workPending && !d.exclusive);
+                assert(finishDisconnectHardwareLocked());
+            } else if (trial==6) {
+                bus.stalledFlush = true;
+                assert(!tb710fu_dp_dpu_stop() && bus.lent && !mmio32(mdp+0x150e8));
+                assert(!parkForUsb() && !d.usbParked);
+                bus.stalledFlush = false;
+                assert(tb710fu_dp_dpu_stop());
+            } else if (trial==7) {
+                d.hpdState=0; processWork(); assert(!d.exclusive && !DpScanout::isActive());
+            } else if (!trial) {
+                checkLeaseLocked(d.renewed+15000000000ull);
+                assert(d.retrainReq && d.workPending && !d.exclusive);
+                assert(finishDisconnectHardwareLocked());
+            } else assert(tb710fu_dp_dpu_start(&old,0x26000000,15360,true));
+        }
+        assert(!bus.lent && !d.fecRequested && !d.fecConfirmed && !d.exclusive);
+        assert(mmio32(mdp+0x150e8)==15 && mmio32(mdp+0x44004)==0x07d00320);
+        assert(mmio32(mdp+0x80134)==0x07d00640 && mmio32(mdp+0x80f04)==0x1801);
+        assert(finishDisconnectHardwareLocked());
+    }
+    IOLockFree(d.lock); d.lock = nullptr;
+    printf("[PASS] testExclusive (handback, FEC rejection, contention, expiry, HPD loss, deferred drain)\n");
+}
+
 static void testDirectHighRefresh() {
     using namespace DpCtrl;
-    // HPD=1 P276MV, stream 7. 13 real IOAV timings before the panel quirk.
-    static constexpr uint8_t direct[256] = {
-        0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x31, 0x03, 0xfc, 0x90, 0x00, 0x00, 0x00, 0x00,
-        0x15, 0x23, 0x01, 0x04, 0xb5, 0x3c, 0x22, 0x78, 0x1b, 0x23, 0x25, 0xaf, 0x4e, 0x38, 0xb9, 0x27,
-        0x0b, 0x50, 0x54, 0xa5, 0x4b, 0x00, 0xd1, 0xc0, 0x61, 0x40, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
-        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x08, 0xe8, 0x00, 0x30, 0xf2, 0x70, 0x5a, 0x80, 0xb0, 0x58,
-        0x4a, 0x00, 0x55, 0x50, 0x21, 0x00, 0x00, 0x1a, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x30, 0x78, 0xff,
-        0xff, 0x82, 0x01, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xfc, 0x00, 0x50,
-        0x32, 0x37, 0x36, 0x4d, 0x56, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xff,
-        0x00, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x01, 0xe3,
-        0x02, 0x03, 0x3e, 0xf1, 0x23, 0x09, 0x07, 0x07, 0x83, 0x01, 0x00, 0x00, 0x4e, 0x76, 0x61, 0x60,
-        0x5f, 0x01, 0x02, 0x03, 0x04, 0x90, 0x11, 0x12, 0x13, 0x1f, 0x3f, 0xe2, 0x00, 0x7f, 0xe3, 0x05,
-        0xc0, 0x01, 0xe6, 0x06, 0x07, 0x01, 0x8f, 0x8a, 0x00, 0x74, 0x1a, 0x00, 0x00, 0x03, 0x01, 0x30,
-        0x78, 0x00, 0x44, 0x00, 0x00, 0x00, 0x00, 0x78, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6a, 0x5e,
-        0x00, 0xa0, 0xa0, 0xa0, 0x29, 0x50, 0x30, 0x20, 0x35, 0x00, 0x55, 0x50, 0x21, 0x00, 0x00, 0x1a,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x69,
-    };
     auto &d = gDp;
     for (unsigned rate : {5400u,8100u}) {
         initStreamTest();
@@ -1763,6 +2159,7 @@ static void testP276Modes() {
         0x20, 0x35, 0x00, 0x55, 0x50, 0x21, 0x00, 0x00, 0x1a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40,
     };
     auto &d = DpCtrl::gDp;
+    unmapMmio(d.dp);
     d = {};
     std::memcpy(d.edidRaw, edid, sizeof(edid));
     d.edidLen = sizeof(edid);
@@ -1944,6 +2341,7 @@ static void testP276Modes() {
 
 static void testTimingGuards() {
     auto &d = DpCtrl::gDp;
+    unmapMmio(d.dp);
     d = {}; d.isBranchConverter = true; d.sinkMaxTmdsKhz = 165000;
     makeTestEdid256(d.edidRaw); d.edidLen = 256;
     // Block 0 CVT-RB 1080p has the same rounded rate as Block 1 CTA VIC16.
@@ -2784,6 +3182,11 @@ int main() {
     testExtendedReceiver();
     testHbr3Fallback();
     testDirectHighRefresh();
+    testCompressionProbe();
+    testDscProfile();
+    testOtgDetach();
+    testComboHandoff();
+    testExclusive();
     testValidatedSwapSource();
     testDirectSlotLifetime();
     testSubmissionAndWork();
@@ -2792,6 +3195,7 @@ int main() {
     testDpScanout();
     testEdidStreamAndHotplug();
     testGopSupportStartAndExtAbiInvariants();
+    releaseTestMappings();
     printf("ALL TB710FU EXTERNAL DP TESTS PASSED!\n");
     return 0;
 }

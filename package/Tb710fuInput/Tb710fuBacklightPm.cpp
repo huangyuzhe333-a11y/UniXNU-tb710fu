@@ -924,15 +924,11 @@ extern "C" void tb710fu_backlight_init(void)
 extern "C" volatile uint32_t native_legacy_panel_off = 0u;
 
 extern "C" void tb710fu_sensors_panel_changed(void) __attribute__((weak_import));
-// The CPU governor may still be the pre-notification version.
-extern "C" void tb710fu_governor_policy_changed(void) __attribute__((weak_import));
 
-// Notifications are hints, delivered after dropping the backlight lock.
-// Workers re-read the final state, including a rapid reversal.
-static void notifyPanelChange(bool on)
+// Both workers re-read the current state, even if another edge arrived
+// between unlocking the backlight and sending this notification.
+static void notifyPanelChange()
 {
-    if (on) tb710fu_interaction_started(mach_absolute_time());
-    else if (tb710fu_governor_policy_changed) tb710fu_governor_policy_changed();
     tb710fu_touch_panel_changed();
     if (tb710fu_sensors_panel_changed) tb710fu_sensors_panel_changed();
 }
@@ -972,8 +968,8 @@ extern "C" int tb710fu_backlight_snapshot(uint32_t *edges, uint64_t *awakeMs,
     return dark ? 1 : 0;
 }
 
-// A cancelled sleep may restore only the physical edge it produced. Keep
-// checking the generation, changing power and taking the ticket under one lock.
+// For a sleep transition, capture or check the physical edge under the
+// same lock as the I2C operation. Ordinary requests remain idempotent.
 static bool changeBacklightPower(bool on, uint32_t *ticket)
 {
     IOLock *lock = ensure_bl_lock();
@@ -993,22 +989,19 @@ static bool changeBacklightPower(bool on, uint32_t *ticket)
         return false;
     }
     const bool currentlyOff = (__atomic_load_n(&gBlPanelOff, __ATOMIC_ACQUIRE) != 0u);
-    if (ticket && (currentlyOff != on ||
-                   (on && *ticket != __atomic_load_n(&gBlPowerGen, __ATOMIC_ACQUIRE)))) {
+    if (currentlyOff != on) {
+        IOLockUnlock(lock);
+        return !ticket;
+    }
+    if (ticket && on && *ticket != __atomic_load_n(&gBlPowerGen, __ATOMIC_ACQUIRE)) {
         IOLockUnlock(lock);
         return false;
-    }
-    if (on && !currentlyOff) {
-        IOLockUnlock(lock);
-        return true;
-    }
-    if (!on && currentlyOff) {
-        IOLockUnlock(lock);
-        return true;
     }
     /* Physical SY7758 LEDs extinguish immediately on kOpPowerOff, so keep the
      * last rendered GOP scanout intact instead of painting 25.6 MiB solid black;
      * waking then shows the frame immediately without a lit-black flash. */
+    // A delayed successful relight must not end the next sleep request.
+    const uint64_t penToken = on ? tb710fu_pen_sleep_token() : 0;
     gBlLastResult = run_backlight_op(on ? kOpPowerOn : kOpPowerOff, 0u);
     if (gBlLastResult == 0) {
         accountPanelEdge(on);
@@ -1032,8 +1025,21 @@ static bool changeBacklightPower(bool on, uint32_t *ticket)
     }
     const bool ok = (gBlLastResult == 0);
     IOLockUnlock(lock);
-    if (ok) notifyPanelChange(on);
+    if (ok) notifyPanelChange();
+    // Wake the dark-panel CPU/GPU governor waits before the first UI frame.
+    if (ok && on) tb710fu_interaction_started(mach_absolute_time());
+    if (ok && penToken) tb710fu_pen_sleep_relit(penToken);
     return ok;
+}
+
+extern "C" bool tb710fu_backlight_is_off(void)
+{
+    return __atomic_load_n(&gBlPanelOff, __ATOMIC_ACQUIRE) != 0u;
+}
+
+extern "C" uint32_t tb710fu_backlight_power_gen(void)
+{
+    return __atomic_load_n(&gBlPowerGen, __ATOMIC_ACQUIRE);
 }
 
 extern "C" bool tb710fu_backlight_power(bool on)
@@ -1051,16 +1057,6 @@ extern "C" bool tb710fu_backlight_unpark(uint32_t offGeneration)
     return changeBacklightPower(true, &offGeneration);
 }
 
-extern "C" bool tb710fu_backlight_is_off(void)
-{
-    return __atomic_load_n(&gBlPanelOff, __ATOMIC_ACQUIRE) != 0u;
-}
-
-extern "C" uint32_t tb710fu_backlight_power_gen(void)
-{
-    return __atomic_load_n(&gBlPowerGen, __ATOMIC_ACQUIRE);
-}
-
 extern "C" int tb710fu_backlight_set_level(uint32_t level)
 {
     IOLock *lock = ensure_bl_lock();
@@ -1073,6 +1069,7 @@ extern "C" int tb710fu_backlight_set_level(uint32_t level)
     const bool currentlyOff = tb710fu_backlight_is_off();
     const bool waking = level && currentlyOff;
     const bool sleeping = !level && !currentlyOff;
+    const uint64_t penToken = waking ? tb710fu_pen_sleep_token() : 0;
     gBlLastResult = run_backlight_op(kOpSetLevel, level);
     if (gBlLastResult == 0) {
         ++gBlSets;
@@ -1088,7 +1085,9 @@ extern "C" int tb710fu_backlight_set_level(uint32_t level)
     if (gBlLastResult != 0) ++gBlFailures;
     const int rc = gBlLastResult;
     IOLockUnlock(lock);
-    if (!rc && (waking || sleeping)) notifyPanelChange(waking);
+    if (!rc && (waking || sleeping)) notifyPanelChange();
+    if (!rc && waking) tb710fu_interaction_started(mach_absolute_time());
+    if (!rc && penToken) tb710fu_pen_sleep_relit(penToken);
     return rc;
 }
 

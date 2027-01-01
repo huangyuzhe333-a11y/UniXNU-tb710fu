@@ -659,7 +659,10 @@ class Tb710fuExternalDisplay : public IOMobileFramebufferLegacy {
                 m.h_active > 3840u || m.v_active > 2160u) continue;
             const uint64_t stride = (static_cast<uint64_t>(m.h_active) * 4ull + 63ull) & ~63ull;
             if (stride * m.v_active > static_cast<uint64_t>(kExtMaxPages) * 4096ull) continue;
-            if (!maxPclk || !m.pixel_clock_khz || m.pixel_clock_khz > maxPclk) continue;
+            // The controller appends CTA-118 only after validating the 4HS profile.
+            const bool dsc = m.timing_key == 118 && m.pixel_clock_khz == 1188000 &&
+                             m.h_active == 3840 && m.v_active == 2160 && m.refresh_hz == 120;
+            if (!maxPclk || !m.pixel_clock_khz || (!dsc && m.pixel_clock_khz > maxPclk)) continue;
             modes[modeCount++] = m;
         }
         if (!modeCount) return false; // Never resurrect a mode filtered by DPCD/EDID.

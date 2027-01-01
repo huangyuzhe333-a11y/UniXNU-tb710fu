@@ -17,6 +17,7 @@ HEAD = r"""
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE 1
 #endif
+#undef NDEBUG
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -31,30 +32,10 @@ static bool dark, failSend;
 static unsigned sends, hellos, announcements, refuseOnce;
 static uint64_t nowMs() { return clockMs; }
 static bool tb710fu_backlight_is_off() { return dark; }
-static unsigned rawCount;
-static uint32_t rawLux;
-static void tb710fu_backlight_auto_lux(uint32_t x) { ++rawCount; rawLux=x; }
+static void tb710fu_backlight_auto_lux(uint32_t) {}
 static bool tb710fu_hid_accel_ready() { return false; }
-static uint32_t gAlsReady, gAlsLastMlux, gAlsReportIntervalMs=200;
-static int obj, *gAlsDevice=&obj, *gAlsReport=&obj, *gSensorHidLock=&obj;
-struct Buf { int alsVtable; };
-static Buf buf, *gBuf=&buf;
-static int lockDepth;
-static void IOLockLock(int *) { assert(!lockDepth++); }
-static void IOLockUnlock(int *) { assert(!--lockDepth); }
-static unsigned pushed, pushAttempts;
-static bool failHid;
-static uint32_t sentLux;
-constexpr int kIOReturnSuccess = 0;
-static int submit_report(int *, int, int *, uint8_t *pkt, size_t n) {
-    assert(lockDepth==1 && !dark && n==4);
-    ++pushAttempts;
-    if (failHid) return 1;
-    sentLux=pkt[0] | (uint32_t(pkt[1])<<8) | (uint32_t(pkt[2])<<16) | (uint32_t(pkt[3])<<24);
-    assert(gAlsLastMlux==sentLux);
-    ++pushed;
-    return kIOReturnSuccess;
-}
+static bool tb710fu_hid_als_ready() { return false; }
+static void tb710fu_hid_als_report(uint32_t) {}
 static void tb710fu_hid_accel_report(int, int, int) {}
 struct Tb710fuPowerLink {};
 static int tb710fu_power_link_send(Tb710fuPowerLink *, const uint8_t *packet, uint32_t) {
@@ -74,21 +55,9 @@ static bool readVector(const char *name, char *buf, size_t n) {
     else snprintf(buf, n, "%d,%d,%d", v[0], v[1], v[2]);
     return true;
 }
-#if defined(__APPLE__)
-#include <sys/sysctl.h>
-static int sensorSysctl(const char *name, void *data, size_t *size, void *write, size_t length) {
-    assert(!write && !length && data && size && *size);
-    return readVector(name, static_cast<char *>(data), *size) ? 0 : -1;
-}
-// Exercise the Darwin adapter itself without querying any host device.
-#define sysctlbyname sensorSysctl
-#endif
 """
 
 CHECKS = r"""
-#if defined(__APPLE__)
-#undef sysctlbyname
-#endif
 static void control(uint32_t type, uint32_t port = 7) {
     const uint32_t packet[] = {1, type, 2, QCOM_QRTR_PORT_CTRL, 0, 20, 1, QCOM_QRTR_PORT_CTRL,
                                type, SSC_QMI_SERVICE, 0, 2, port};
@@ -135,9 +104,7 @@ static void reply(uint16_t id, uint8_t result, uint8_t status, uint32_t port = 8
     serviceSensorQrtr();
 }
 int main() {
-#if !defined(__APPLE__)
     auto tbReadQuarterTurn = [] { return tbReadQuarterTurnWith(readVector); };
-#endif
     auto &q = gSens.qrtr;
     static QrtrPkt ring[kQrtrRingSlots];
     static Tb710fuPowerLink link;
@@ -165,23 +132,15 @@ int main() {
     discover();
     report(gravity, nine, 0); report(accel, 0, nine);
     assert(tbReadQuarterTurn() == 0 && tb710fu_orientation_get_deg() == 90);
-    assert(sscWaitMs(false, false) == 250 && sscWaitMs(false, true) == 100);
-    assert(!gSscDarkLong && !gSscDarkRetry);
     gSens.alsSuid = {40, 41};
     report(gSens.alsSuid, nine, 0, 3, 7);
     assert(gSens.alsEvents == 1);
     report(gSens.alsSuid, nine, 0);
     assert(gSens.alsEvents == 2 && gSens.alsLastMlux == 9000);
     dark = true;
-    assert(sscWaitMs(true, true) == 1000);
     report(gSens.alsSuid, 0, 0); // Before the worker can disable the stream.
     report(gravity, 0, nine);
     step();
-    assert(sscWaitMs(true, false) == 5000);
-    q.resume_owed = 1;
-    assert(sscWaitMs(true, false) == 1000);
-    assert(gSscDarkLong == 1 && gSscDarkRetry == 2);
-    q.resume_owed = 0;
     report(gSens.alsSuid, 0, 0);
     assert(gSens.alsEvents == 2 && gSens.alsLastMlux == 9000);
     report(gravity, 0, nine); report(accel, nine, 0);
@@ -298,7 +257,6 @@ int main() {
     assert(sends == before + 3 && tbReadQuarterTurn() == -1);
     assert(gSens.accelStop.pending && ssc_suid_equal(&gSens.accelStop.id, &gSens.accelSuid));
     assert(!gSens.alsStop.pending && !gSens.gravStop.pending && !gSens.gyroStop.pending);
-    assert(sscWaitMs(true, false) == 1000);
     clockMs += 2999; step(); assert(sends == before + 3);
     ++clockMs; failSend = true; step(); assert(sends == before + 4);
     failSend = false;
@@ -444,9 +402,9 @@ int main() {
     failSend = false; ++clockMs; step();
     assert(sends == before + 8 && allPending() && ssc_suid_equal(&gSens.gyroStop.id, &newGyro));
     dark = true; clockMs += 2997; step();
-    assert(allPending() && sscWaitMs(true, false) == 1000 && sends == before + 8);
+    assert(allPending() && sends == before + 8);
     ++clockMs; step();
-    assert(!stopsPending() && sscWaitMs(true, false) == 5000 && sends == before + 12);
+    assert(!stopsPending() && sends == before + 12);
     dark = false; ++clockMs; step();
     assert(sends == before + 16 && gSens.subSent && gSens.accelSubSent && gSens.gravSubSent && gSens.gyroSubSent);
     report(newGyro, nine, 0, 2, 8); assert(!gSens.gyroValid);
@@ -477,65 +435,6 @@ int main() {
     report(lastAls, 0, 0, 2, 8);
     clockMs += 3000; otherReports(); step(); assert(gSens.alsLastMlux == 0 && sends == before + 2);
 
-    // Late attach, an unchanging stream, a final on-change sample and a
-    // return to the anchor. Exercise the real HID cache, payload and lock.
-    assert(!pushed && gSens.alsHidPending);
-    gAlsReady=1; step();
-    assert(pushed==1 && !sentLux && !gSens.alsHidPending);
-    const uint32_t nineHalf=0x41180000u, ten=0x41200000u;
-    auto light=[&](uint32_t x) { report(lastAls,x,0,2,8); };
-    light(nine); assert(pushed==2 && sentLux==9000);
-    ++clockMs; light(nineHalf);
-    assert(gSens.alsHidPending && sentLux==9000 && rawLux==9500 && gAlsLastMlux==9500);
-    clockMs+=198; step(); assert(pushed==2);
-    ++clockMs; step(); assert(pushed==3 && sentLux==9500 && !gSens.alsHidPending);
-    light(nine); light(nineHalf); clockMs+=200; step();
-    assert(!gSens.alsHidPending && pushed==3);
-    light(nine); light(ten); assert(pushed==5 && sentLux==10000); // 1 lux
-    light(0x40800000u); light(0x40900000u); // 4 -> 4.5 lux, exactly 12.5%
-    assert(pushed==7 && sentLux==4500);
-    light(0); light(0x3f000000u); assert(pushed==9 && sentLux==500);
-    light(nine);
-    gAlsReportIntervalMs=20;
-    clockMs+=19; light(nineHalf); assert(pushed==10 && sentLux==9000);
-    ++clockMs; step(); assert(pushed==11 && sentLux==9500);
-    gAlsReportIntervalMs=65535;
-    light(nine); clockMs+=200; step(); assert(pushed==12 && sentLux==9000);
-    --clockMs; light(nineHalf); assert(pushed==13 && sentLux==9500);
-
-    // A failed send is never an anchor. One retry of a final sample,
-    // then no work until the sensor actually changes again.
-    failHid=true;
-    light(0); assert(pushAttempts==14 && !gSens.alsHidSeeded);
-    clockMs+=199; step(); assert(pushAttempts==14);
-    ++clockMs; step(); assert(pushAttempts==15 && !gSens.alsHidPending);
-    clockMs+=500; step(); assert(pushAttempts==15 && gSens.alsHidErrors==2);
-    failHid=false; light(nine); assert(pushed==14 && sentLux==9000);
-    gAlsReportIntervalMs=200;
-    light(nineHalf); assert(gSens.alsHidPending);
-    dark=true; step();
-    assert(!gSens.alsHidPending && !gSens.alsHidSeeded);
-    clockMs+=500; dark=false; step();
-    assert(gSens.subSent && gSens.alsLastMlux==-1 && pushed==14);
-    before=sends;
-    clockMs+=2999; otherReports(); step(); assert(sends==before);
-    uint16_t ack=gSens.qmiTxn;
-    ++clockMs; otherReports(); step(); assert(sends==before+1);
-    reply(ack,0,0); assert(gSens.subAcked);
-    clockMs+=3000; otherReports(); step(); assert(sends==before+1 && pushed==14);
-    light(nineHalf); assert(pushed==15 && sentLux==9500);
-
-    // 9 Hz synthetic quiet trace using the measured arrival cadence.
-    auto raw0=rawCount, sent0=pushed;
-    for(unsigned i=0;i<540;++i) {
-        clockMs+=111;
-        light(i%2?nineHalf:nine);
-        step();
-    }
-    assert(rawCount-raw0==540 && pushed-sent0==270 && sentLux==9500);
-    assert(!lockDepth && gSens.alsHidPushes==pushed);
-    printf("PASS ALS quiet raw=%u hid=%u, immediate steps and awake-only final sample\n",
-           rawCount-raw0,pushed-sent0);
 }
 """
 
@@ -549,16 +448,14 @@ class MotionSubscription(unittest.TestCase):
             i = source.index(start)
             return source[i:source.index(end, i)]
 
-        hid = (ROOT / "package/Tb710fuInput/Tb710fuInputProbe.cpp").read_text()
         parts = [
             HEAD, "#include <initializer_list>",
-            hid[hid.index('extern "C" bool tb710fu_hid_als_ready('):hid.index('extern "C" bool tb710fu_hid_accel_ready(')],
             part("struct QrtrPkt {", "struct SensorsState {"), "struct SensorsState {",
             part("Tb710fuPowerLink *qrtrLink", "static inline void dsb()"),
             part("static bool floatBitsToMilliLux(", "// Apps SMMU"),
             part("static void qrtrLinkState(", "static void onServlocReceive("),
             part("static bool sendSscRequest(", "static void sscWorker("),
-            "static void step() {", part("serviceSensorQrtr();", "ramping = !screenOffNow"), "}",
+            "static void step() {", part("serviceSensorQrtr();", "ramping = tb710fu_backlight_auto_tick"), "}",
             part('extern "C" int tb710fu_accel_get_mms2(', 'extern "C" int tb710fu_gyro_get_mrads('),
             part('extern "C" int32_t tb710fu_orientation_get_deg(', 'extern "C" size_t tb710fu_sensors_report('),
             SYSCTL, motion[motion.index("static inline int tbQuarterTurn("):], CHECKS,

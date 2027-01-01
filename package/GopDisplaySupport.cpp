@@ -2595,7 +2595,6 @@ static IOLock *tb710fuPanelLock()
     return lock;
 }
 
-
 static unsigned dsiSendShortDcsRetry(uint8_t cmd)
 {
     unsigned rc = 0;
@@ -2606,57 +2605,148 @@ static unsigned dsiSendShortDcsRetry(uint8_t cmd)
     return rc;
 }
 
+// An acknowledged DCS command alone does not tell the touch worker if an
+// active timing engine actually stopped. Count only a new, verified stop.
+static uint32_t gScanoutStops;
+extern "C" uint32_t tb710fu_gop_scanout_stops(void)
+{
+    return __atomic_load_n(&gScanoutStops, __ATOMIC_ACQUIRE);
+}
+
+extern "C" bool tb710fu_touch_has_fw(void) __attribute__((weak_import));
+
+static volatile uint32_t gPanelSwitchInFlight;
+static volatile uint32_t gFlipInFlight;
+
+extern "C" bool tb710fu_panel_flip_enter(void)
+{
+    if (__atomic_load_n(&gPanelSwitchInFlight, __ATOMIC_SEQ_CST) != 0u) return false;
+    __atomic_fetch_add(&gFlipInFlight, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&gPanelSwitchInFlight, __ATOMIC_SEQ_CST) != 0u) {
+        __atomic_fetch_sub(&gFlipInFlight, 1u, __ATOMIC_SEQ_CST);
+        return false;
+    }
+    return true;
+}
+
+extern "C" void tb710fu_panel_flip_leave(void)
+{
+    __atomic_fetch_sub(&gFlipInFlight, 1u, __ATOMIC_SEQ_CST);
+}
+
+// Not a system sleep: INTF0 still needs the shared TOP0 interrupt. Keep
+// the DSI hosts powered and freeze their flips until the DP owner has put
+// the original LM, DSC and CTL shadow registers back.
+static bool gLentToDp;
+extern "C" bool tb710fu_gop_lend_panel(bool acquire)
+{
+    IOLock *lock = tb710fuPanelLock();
+    if (!lock) return false;
+    if (acquire) {
+        if (!IOLockTryLock(lock)) return false;
+    } else IOLockLock(lock);
+    bool ok = false;
+    if (acquire && !gLentToDp && gPanelPower.canSwitch()) {
+        volatile uint32_t *ctl = scanoutCtl();
+        __atomic_store_n(&gPanelSwitchInFlight, 1u, __ATOMIC_SEQ_CST);
+        for (unsigned i = 0; ctl && i < 2000; ++i) {
+            if (__atomic_load_n(&gFlipInFlight, __ATOMIC_SEQ_CST) || scanoutWord(ctl, kCtlFlushStatus)) {
+                IODelay(20);
+                continue;
+            }
+            if (!(scanoutWord(ctl, kIntfBlockBase[0]) & 1u) ||
+                !(scanoutWord(ctl, kIntfBlockBase[1]) & 1u)) break;
+            if (dsiSendShortDcsPair(0x28u) == 1u && sleepToggleScanout(true) &&
+                __atomic_load_n(&gSleepScanoutStoppedMask, __ATOMIC_ACQUIRE) == 3u) {
+                gLentToDp = ok = true;
+            } else {
+                const bool restarted = sleepToggleScanout(false);
+                const unsigned rc = dsiSendShortDcsRetry(0x29u);
+                if (!restarted || rc != 1u) {
+                    gPanelPower.pendingOn = true;
+                }
+            }
+            break;
+        }
+        if (!ok) __atomic_store_n(&gPanelSwitchInFlight, 0u, __ATOMIC_SEQ_CST);
+    } else if (!acquire && gLentToDp) {
+        const bool running = sleepToggleScanout(false);
+        const unsigned rc = dsiSendShortDcsRetry(0x29u);
+        ok = running && rc == 1u;
+        gPanelPower.pendingOn = !ok;
+        gLentToDp = false;
+        __atomic_store_n(&gPanelSwitchInFlight, 0u, __ATOMIC_SEQ_CST);
+        printf("TB710FU DP: panel return scan=%u on=%u\n", running, rc);
+    }
+    IOLockUnlock(lock);
+    return ok;
+}
+
 extern "C" void tb710fu_gop_sleep_suspend(void)
 {
+    // Acquire DP before the panel mutex, never in the reverse order.
+    tb710fu_dp_exit_exclusive();
     IOLock *lock = tb710fuPanelLock();
     if (!lock) return;
     IOLockLock(lock);
+    if (gLentToDp) {
+        IOLockUnlock(lock);
+        return;
+    }
+    if (tb710fu_touch_has_fw && !tb710fu_touch_has_fw()) {
+        snprintf(gSleepSuspendReport, sizeof(gSleepSuspendReport), "sus skip-no-touch-fw");
+        IOLockUnlock(lock);
+        return;
+    }
     if (!gPanelPower.sleeping) {
-        gPanelPower.sleeping = gPanelPower.pendingOn = true;
-        tb710fu_vblank_switch_quiet(true);
-        const unsigned rc = dsiSendShortDcsRetry(0x28u);
-        const bool stopped = rc == 1u && (__atomic_load_n(&gSleepScanoutStoppedMask, __ATOMIC_ACQUIRE) != 0u ||
-                                           sleepToggleScanout(true));
+        const unsigned rc = gPanelPower.suspend(dsiSendShortDcsRetry, tb710fu_vblank_switch_quiet);
+        // A second sleep can follow a failed start. Keep the saved timing
+        // state for the next wake instead of sampling the stopped engines.
+        const bool parked = __atomic_load_n(&gSleepScanoutStoppedMask, __ATOMIC_ACQUIRE) != 0u;
+        const bool stopped = parked || sleepToggleScanout(true);
+        if (!parked && stopped && __atomic_load_n(&gSleepScanoutStoppedMask, __ATOMIC_ACQUIRE))
+            __atomic_add_fetch(&gScanoutStops, 1u, __ATOMIC_RELEASE);
         snprintf(gSleepSuspendReport, sizeof(gSleepSuspendReport),
                  "sus dcs28=%u sc=%u (%s)", rc, stopped ? 1u : 0u, gSleepScanoutReport);
     }
     IOLockUnlock(lock);
 }
 
-static void resumePanelLocked()
+static bool resumePanelLocked()
 {
-    // Cancellation may have just one notification. Retry once after DCS
-    // Display On, even when it succeeded but a frame counter stayed stuck.
-    for (unsigned attempt = 0; attempt < 2u && gPanelPower.pendingOn; ++attempt) {
-        if (attempt) IOSleep(10);
-        const unsigned rc = gPanelPower.resume(dsiSendShortDcsPair,
-                                                tb710fu_vblank_switch_quiet, [] { return sleepToggleScanout(false); });
-        char detail[144];
-        snprintf(detail, sizeof(detail), "%s", gSleepScanoutReport);
-        snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport),
-                 "resume dcs29_rc=%u scanout=%u %s", rc, __atomic_load_n(&gSleepScanoutStoppedMask, __ATOMIC_ACQUIRE) ? 0u : 1u, detail);
-        printf("TB710FU GopDisplay: %s\n", gSleepScanoutReport);
-    }
+    if (!gPanelPower.pendingOn) return true;
+    bool started = false;
+    const unsigned rc = gPanelPower.resume(dsiSendShortDcsRetry, tb710fu_vblank_switch_quiet, [&] {
+        started = !__atomic_load_n(&gSleepScanoutStoppedMask, __ATOMIC_ACQUIRE) ||
+                  sleepToggleScanout(false);
+        return started;
+    });
+    char prev[96];
+    snprintf(prev, sizeof(prev), "%s", gSleepScanoutReport);
+    snprintf(gSleepScanoutReport, sizeof(gSleepScanoutReport),
+             "res dcs29=%u sc=%u (%s)", rc, started ? 1u : 0u, prev);
+    return gPanelPower.canSwitch();
 }
 
-extern "C" void tb710fu_gop_sleep_resume(void)
+extern "C" bool tb710fu_gop_sleep_resume(void)
 {
     IOLock *lock = tb710fuPanelLock();
-    if (!lock) return;
+    if (!lock) return true; // No suspend could have run without the same lock.
     IOLockLock(lock);
-    resumePanelLocked();
+    const bool ready = resumePanelLocked();
     IOLockUnlock(lock);
+    return ready;
 }
 
-// A previous Display On or scanout start failed and no further PM
-// notification is guaranteed. Only a fresh physical press may retry here.
-extern "C" bool tb710fu_gop_retry_on_power(void)
+// A fresh press may retry an incomplete wake, never an ongoing suspend.
+// Consume that press even on failure so its release cannot schedule sleep.
+extern "C" bool tb710fu_gop_retry_on_power(bool *ready)
 {
     IOLock *lock = tb710fuPanelLock();
-    if (!lock) return false;
+    if (!lock || !ready) return false;
     IOLockLock(lock);
     const bool retry = gPanelPower.needsWakeRetry();
-    if (retry) resumePanelLocked();
+    if (retry) *ready = resumePanelLocked();
     IOLockUnlock(lock);
     return retry;
 }
@@ -2798,7 +2888,7 @@ extern "C" int tb710fu_panel_switch_hz(unsigned targetHz)
 {
     IOLock *lock = tb710fuPanelLock();
     if (!lock || !IOLockTryLock(lock)) return -6;
-    const int rc = gPanelPower.canSwitch() ? tb710fu_panel_switch_hz_impl(targetHz, true) : -6;
+    const int rc = !gLentToDp && gPanelPower.canSwitch() ? tb710fu_panel_switch_hz_impl(targetHz, true) : -6;
     IOLockUnlock(lock);
     return rc;
 }

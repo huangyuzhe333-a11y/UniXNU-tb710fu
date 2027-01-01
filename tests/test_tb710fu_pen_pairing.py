@@ -137,6 +137,7 @@ void tb710fu_nvt_pen_step(tb710fu_nvt_chip*, tb710fu_nvt_pen_cmd *cmd, uint64_t 
 """,
             driver[driver.index("int gPenSleepEnabled ="):driver.index("void applyPenSleep(")],
             driver[driver.index("void endPenSleep("):driver.index("void prepareStandby()")],
+            driver[driver.index('extern "C" uint64_t tb710fu_pen_sleep_token('):driver.index('extern "C" int tb710fu_double_tap_wake_get(')],
             driver[driver.index("volatile int32_t gPenEnabled"):driver.index("volatile uint32_t gPenHidReady")],
             driver[driver.index("void apply_pen_mode()"):driver.index("static uint16_t pen_report_word(")],
             driver[driver.index('extern "C" int tb710fu_pen_get('):driver.index('extern "C" size_t tb710fu_touch_status(')].replace('extern "C" ', ''),
@@ -230,6 +231,22 @@ void test_manual_profile() {
                            "timeout=0 cancelled=0 refused=0 waking=0 relit=0 disabled=1 pen_off=1 stopped=0"));
     assert(!tb710fu_pen_sleep_detail(status, 8) && !tb710fu_pen_sleep_detail(nullptr, sizeof status));
     assert(!tb710fu_pen_profile_get());
+    tb710fu_pen_set(1);
+    off = false;
+    ++ns;
+    const uint64_t old = beginPenSleep();
+    assert(old && old == tb710fu_pen_sleep_token());
+    endPenSleep(Tb710fuPenSleep::Cancelled);
+    ++ns;
+    const uint64_t current = beginPenSleep();
+    assert(current && current != old && !beginPenSleep());
+    const auto calls = workCalls;
+    tb710fu_pen_sleep_relit(old);
+    endPenSleep(Tb710fuPenSleep::Refused, old);
+    endPenSleep(Tb710fuPenSleep::Refused, 0);
+    assert(tb710fu_pen_sleep_token() == current && workCalls == calls);
+    tb710fu_pen_sleep_relit(current);
+    assert(!tb710fu_pen_sleep_token() && workCalls == calls + 1);
 }
 void test_pro_link() {
     reset();

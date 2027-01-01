@@ -1119,6 +1119,131 @@ void Tb710fuAudioDevice::serviceRing()
     }
 }
 
+void Tb710fuAudioDevice::sleepSuspend()
+{
+    if (!stateLock) return;
+    IOLockLock(stateLock);
+    if (audioSleeping || stage < Tb710fuAudioGraphOpen || graph.step != Tb710fuGraphRunning || !linkReady()) {
+        IOLockUnlock(stateLock);
+        return;
+    }
+    audioSleeping = 1u;
+    if (ringLock) {
+        IOSimpleLockLock(ringLock);
+        idleArmed = false;
+        IOSimpleLockUnlock(ringLock);
+    }
+    if (tick) tick->cancelTimeout();
+    for (auto &part : amp) {
+        if (part.present && part.pairs && !part.pair_errors) {
+            i2c.geni.address = part.address;
+            (void)tb710fu_amp_mute(&part, 1);
+        }
+    }
+    uint8_t packet[kMessage];
+    auto sendGraphOp = [&](uint32_t op, uint32_t sg) {
+        const uint32_t tok = ++graph.gpr.next_token;
+        const uint32_t bytes = tb710fu_ar_graph_command(packet, sizeof packet, &graph.gpr, tok, op, sg);
+        if (bytes) {
+            graph.gpr.sent++;
+            (void)pushPacket(packet, bytes);
+        }
+    };
+    sendGraphOp(TB710FU_AR_OP_GRAPH_STOP, TB710FU_AR_SG_PLAY);
+    sendGraphOp(TB710FU_AR_OP_GRAPH_STOP, TB710FU_AR_SG_SPEAKER);
+    if (options.enableCapture) {
+        sendGraphOp(TB710FU_AR_OP_GRAPH_STOP, TB710FU_AR_SG_CAPTURE);
+        sendGraphOp(TB710FU_AR_OP_GRAPH_STOP, TB710FU_AR_SG_MIC);
+    }
+    if (speakerClockToken) {
+        const uint32_t clock = graphConfig.tdm.use_tdm ? TB710FU_AR_CLK_SEC_TDM_IBIT : TB710FU_AR_CLK_SEC_I2S_IBIT;
+        const uint32_t tok = ++graph.gpr.next_token;
+        const uint32_t bytes = tb710fu_ar_prm_clock(packet, sizeof packet, &graph.gpr, tok, clock, 0u);
+        if (bytes) {
+            graph.gpr.sent++;
+            (void)pushPacket(packet, bytes);
+        }
+        speakerClockToken = 0u;
+    }
+    if (micClockSent) {
+        const uint32_t tokM = ++graph.gpr.next_token;
+        const uint32_t bytesM = tb710fu_ar_prm_clock(packet, sizeof packet, &graph.gpr, tokM,
+                                                     TB710FU_AR_CLK_TX_CORE_MCLK, 0u);
+        if (bytesM) {
+            graph.gpr.sent++;
+            (void)pushPacket(packet, bytesM);
+        }
+        const uint32_t votes[2] = {TB710FU_AR_HW_DCODEC, TB710FU_AR_HW_MACRO};
+        for (unsigned i = 0u; i < 2u; ++i) {
+            const uint32_t tok = ++graph.gpr.next_token;
+            const uint32_t bytes = tb710fu_ar_prm_vote(packet, sizeof packet, &graph.gpr, tok, votes[i], 0);
+            if (bytes) {
+                graph.gpr.sent++;
+                (void)pushPacket(packet, bytes);
+            }
+        }
+        micClockSent = 0u;
+        micClockReady = 0u;
+    }
+    IOLockUnlock(stateLock);
+    /* Give ADSP up to 60 ms to drain STOP/PRM_RELEASE responses before masked standby. */
+    IOSleep(60);
+    IOLockLock(stateLock);
+    serviceRing();
+    IOLockUnlock(stateLock);
+    printf("TB710FU audio: standby parked (APM STOP + PRM clocks released)\n");
+}
+
+void Tb710fuAudioDevice::sleepResume()
+{
+    if (!stateLock) return;
+    IOLockLock(stateLock);
+    if (!audioSleeping) {
+        IOLockUnlock(stateLock);
+        return;
+    }
+    audioSleeping = 0u;
+    if (linkReady() && graph.step == Tb710fuGraphRunning) {
+        if (graphConfig.tdm.interface == 1u && graphConfig.tdm.ws_source == 1u && !speakerClockToken)
+            requestSpeakerClock();
+        if (options.enableCapture && !micClockSent)
+            requestMicClocks();
+        uint8_t packet[kMessage];
+        auto sendGraphOp = [&](uint32_t op, uint32_t sg) {
+            const uint32_t tok = ++graph.gpr.next_token;
+            const uint32_t bytes = tb710fu_ar_graph_command(packet, sizeof packet, &graph.gpr, tok, op, sg);
+            if (bytes) {
+                graph.gpr.sent++;
+                (void)pushPacket(packet, bytes);
+            }
+        };
+        sendGraphOp(TB710FU_AR_OP_GRAPH_PREPARE, TB710FU_AR_SG_SPEAKER);
+        sendGraphOp(TB710FU_AR_OP_GRAPH_PREPARE, TB710FU_AR_SG_PLAY);
+        sendGraphOp(TB710FU_AR_OP_GRAPH_START, TB710FU_AR_SG_SPEAKER);
+        sendGraphOp(TB710FU_AR_OP_GRAPH_START, TB710FU_AR_SG_PLAY);
+        if (options.enableCapture) {
+            sendGraphOp(TB710FU_AR_OP_GRAPH_PREPARE, TB710FU_AR_SG_MIC);
+            sendGraphOp(TB710FU_AR_OP_GRAPH_PREPARE, TB710FU_AR_SG_CAPTURE);
+            sendGraphOp(TB710FU_AR_OP_GRAPH_START, TB710FU_AR_SG_MIC);
+            sendGraphOp(TB710FU_AR_OP_GRAPH_START, TB710FU_AR_SG_CAPTURE);
+        }
+        for (auto &part : amp) {
+            if (part.present && part.pairs && !part.pair_errors) {
+                part.output_enabled = 0u;
+                if (!muted) {
+                    i2c.geni.address = part.address;
+                    (void)tb710fu_amp_mute(&part, 0);
+                }
+            }
+        }
+        ampEnableAttempts = 0u;
+        ampEnableAfterUs = 0u;
+    }
+    startActiveTick();
+    IOLockUnlock(stateLock);
+    printf("TB710FU audio: standby resumed (APM START + PRM clocks restored)\n");
+}
+
 // Both scheduling paths hold stateLock. Publish the idle decision under
 // ringLock only after the last queue/epoch check. A later GLINK callback
 // queues one workloop action, without racing the timer generation.
@@ -1164,6 +1289,10 @@ void Tb710fuAudioDevice::tickOnce(IOTimerEventSource *sender)
     const uint64_t now = nowUs();
     uint32_t reachedStage = Tb710fuAudioOff;
     IOLockLock(stateLock);
+    if (audioSleeping) {
+        IOLockUnlock(stateLock);
+        return;
+    }
     native_tb710fu_audio_stats[1] = (int32_t)options.stage;
     if (link) {
         const uint32_t epoch = __atomic_load_n(&linkEpoch, __ATOMIC_ACQUIRE);

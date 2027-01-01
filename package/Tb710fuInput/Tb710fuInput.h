@@ -34,13 +34,13 @@ uint32_t tb710fu_qup1_vote_update(uint32_t mask, uint32_t value);
 /* Dual SY7758 backlight power & brightness control (i2c6 master + i2c2 slave). */
 void tb710fu_backlight_init(void);
 bool tb710fu_backlight_power(bool on);
+/* Sleep may undo only its own successful on -> off transition. */
 bool tb710fu_backlight_park(uint32_t *offGeneration);
 bool tb710fu_backlight_unpark(uint32_t offGeneration);
 bool tb710fu_backlight_is_off(void);
 uint32_t tb710fu_backlight_power_gen(void);
 /* Returns 1 for dark, 0 for lit, -1 for a busy or unavailable controller. */
 int tb710fu_backlight_snapshot(uint32_t *edges, uint64_t *awakeMs, uint64_t *darkMs, uint32_t *failures);
-void tb710fu_touch_panel_changed(void);
 bool tb710fu_backlight_native_is_zero(void);
 int tb710fu_backlight_set_level(uint32_t level);
 void tb710fu_backlight_report(void);
@@ -60,10 +60,7 @@ void tb710fu_backlight_auto_get_info(uint32_t *out_mlux, int32_t *out_trim,
 /* Native IOHIDDevice sensor bridges (AppleUSBALSService for CoreBrightness
  * System Settings auto-brightness toggle + 3D Accelerometer HID sensor). */
 bool tb710fu_hid_als_ready(void);
-/* Publish the raw GetReport value even when a push is deferred. Returns
- * the host's current HID Report Interval in milliseconds. */
-uint32_t tb710fu_hid_als_cache(uint32_t milli_lux);
-bool tb710fu_hid_als_report(uint32_t milli_lux);
+void tb710fu_hid_als_report(uint32_t milli_lux);
 bool tb710fu_hid_accel_ready(void);
 void tb710fu_hid_accel_report(int16_t gx_mg, int16_t gy_mg, int16_t gz_mg);
 
@@ -75,6 +72,7 @@ int tb710fu_torch_set_ma(int ma);
 /* Double-tap-to-wake enable (0/1). */
 int tb710fu_double_tap_wake_get(void);
 void tb710fu_double_tap_wake_set(int enabled);
+void tb710fu_touch_panel_changed(void);
 
 /* Keep-awake / no-sleep mode (0/1): screen off only, skip deep standby sleep. */
 int tb710fu_no_sleep_get(void);
@@ -88,6 +86,8 @@ size_t tb710fu_sleep_drain_status(char *dst, size_t capacity);
 /* NT36532 active stylus and CPS8601 magnetic charging dock. */
 int tb710fu_pen_get(void);
 int tb710fu_pen_sleep_get(void);
+uint64_t tb710fu_pen_sleep_token(void);
+void tb710fu_pen_sleep_relit(uint64_t token);
 void tb710fu_pen_sleep_set(int enabled);
 size_t tb710fu_pen_sleep_status(char *dst, size_t capacity);
 size_t tb710fu_pen_sleep_detail(char *dst, size_t capacity);

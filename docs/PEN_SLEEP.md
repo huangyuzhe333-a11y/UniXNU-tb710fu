@@ -20,13 +20,13 @@ the charging dock intact.
   cancellation, successful relight, pen disable, driver stop and timeout
   release ownership. The deadline uses awake time and the worker runs
   asynchronously.
-- The optional series has one board-specific XNU change. It ignores only a
+- The board-specific XNU hook ignores only a
   fallback null-event display tickle from the exact device while the same
   ownership token is live. Other events, pointers and normal system policies
   continue through the original path. This counter can stay zero even with
   successful acquisition.
-- The control is `kern.tb710fu_pen_sleep` (1 on, 0 off). It starts at 1 in
-  this review candidate and resets on reboot. Changing it does not alter
+- The control is `kern.tb710fu_pen_sleep` (1 on, 0 off). It defaults to 1
+  at each boot. Changing it does not alter
   the pen preference or pressure profile.
 
 ## Verify

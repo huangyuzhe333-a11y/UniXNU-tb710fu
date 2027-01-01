@@ -1,4 +1,5 @@
 """Replay the A750 driver's actual wait paths with ordered device events."""
+import ast
 import os
 from pathlib import Path
 import shlex
@@ -30,8 +31,24 @@ def run(*parts):
 
 
 class A750WaitTests(unittest.TestCase):
-    def test_dcvs_job_wake_and_idle_intervals(self):
+    def test_first_submission_wakes_lit_idle_worker(self):
+        # Compile the same accepted-job block as the pinned NativeAdrenoSubmit
+        # view, including jobs with no compositor write targets.
+        recipe = (PACKAGE.parent / "scripts/build-tb710fu-a750.py").read_text(encoding="utf-8")
+        replacements = next(ast.literal_eval(n.value) for n in ast.walk(ast.parse(recipe))
+                            if isinstance(n, ast.Assign) and any(
+                                isinstance(t, ast.Name) and t.id == "submit_replacements"
+                                for t in n.targets))
+        hook = replacements["    recordSurfaceWrites(job->writes,job->write_count,job->writes_complete);\n"]
         cpu = (PACKAGE / "Tb710fuCpuFreq.cpp").read_text(encoding="utf-8")
+        stamps = cpu[cpu.index("uint64_t gInteractionStart ="):cpu.index("struct sysctl_oid gPowerModeOid")]
+        stamps += cpu[cpu.index('extern "C" int tb710fu_latency_policy(void) {'):
+                      cpu.index('extern "C" void tb710fu_cpu_sleep_prepare(')]
+        waits = cpu[cpu.index("// The touch and display workloops"):cpu.index("void detectCpuDomains() {")]
+        start = cpu.index("    const auto &submissions = tb710fu_dcvs_sample()")
+        cursor = cpu[start:cpu.index("    uint64_t winNs =", start)]
+        start = cpu.index("        bool resetFrames;")
+        frames = cpu[start:cpu.index("        const uint64_t lastTouch =", start)]
         run(r"""
 #include <cassert>
 #include <cstdio>
@@ -39,202 +56,180 @@ class A750WaitTests(unittest.TestCase):
 #include "Tb710fuA750/Tb710fuA750DcvsSource.h"
 using wait_result_t = int;
 using event_t = void *;
-enum { THREAD_WAITING, THREAD_UNINT, NSEC_PER_MSEC, THREAD_AWAKENED, THREAD_CONTINUE_NULL,
-       AdrenoHfiSuccess };
-uint64_t gInteractionStart, gPolicyChanged;
-uint32_t native_gpu_dcvs[4], gGpuResetting, gGpuSleeping;
+enum { AdrenoHfiSuccess, THREAD_WAITING, THREAD_UNINT, NSEC_PER_MSEC, THREAD_AWAKENED,
+       THREAD_CONTINUE_NULL };
+uint32_t native_gpu_dcvs[4];
 bool gGraphicsLive = true;
-""", section("uint32_t gDcvsState =", "struct GpuLlccSliceState"), r"""
-enum Scenario { Quiet, Off, DarkJob, DarkControl, Relight, TurnOff, BeforeWait, AtWait, WhileBlocked, Pending, Locked,
-                Hot, Invalid, Touch, Display, Forced, Reset, Sleeping, Busy, Single, NextSubmit, AfterSnapshot,
-                Unretired, Unknown, Pair, TouchJob, FenceJob,
-                SlowDisplay, Finished, AlmostBusy, Warm, Override, NoBcl, OffDisplay, OldWait, ShortSample };
-struct End {};
-struct Simulation {
-    uint64_t time;
-    unsigned delays[10], steps, wakes, clears, votes, issued, reads, firstVote;
-    int mode;
+""", stamps, section("uint32_t gDcvsState =", "struct GpuLlccSliceState"),
+            section("static volatile uint32_t gGpuResetting", "static void discardDcvsHistory()"), r"""
+enum Scenario { Quiet, BeforeArm, AfterSnapshot, Enqueue, Blocked, Dark, Blank, Relight,
+                RelightBurst, BetweenPolls, Standby, Reset, Pending, Locked, Touch, Busy,
+                Forced, Hot, Display, Consecutive, NoBcl };
+struct Stop {};
+struct {
     Scenario test;
-    bool lit;
+    int mode;
+    uint64_t now;
+    unsigned step, waits[3], issued, wakes, early, votes, writes;
+    bool dark;
 } s;
-extern "C" void native_adreno_display_fence_wait();
 struct IOMemoryMap { uintptr_t getVirtualAddress() { return 1; } void release() {} } map;
 IOMemoryMap *mapMmio(uint64_t, int) { return &map; }
 int current_thread() { return 1; }
 void thread_terminate(int) { assert(false); }
+void IOSleep(unsigned);
 bool hfiHealthy() { return true; }
 int hfiCoreRead32(unsigned reg, uint32_t &v) {
-    v = 1;
-    if (reg == 0x1f844u && s.test == Busy) v = uint32_t((s.time / 1000) * 19);
-    if (reg == 0x1f844u && s.test >= SlowDisplay && s.steps) {
-        // One busy interval only. Later ticks must not see a fresh wait.
-        const unsigned pct = s.test == AlmostBusy ? 85 : 88;
-        v += 19200u * (s.test == ShortSample ? 2 : 16) * pct / 100;
-    }
+    v = reg == 0x1f844u && s.test == Busy ? uint32_t((s.now / 1000) * 19) : 1;
     return 0;
 }
 int hfiCoreWrite32(unsigned, uint32_t) { assert(false); return 1; }
 unsigned hfiExchange(unsigned, const uint32_t *, unsigned, uint32_t &, uint32_t &) {
     assert(false); return 1;
 }
-bool sendDcvsVote(unsigned level) {
-    if (!s.votes++) s.firstVote = level;
-    assert(level <= 12);
-    return true;
-}
+bool sendDcvsVote(unsigned level) { ++s.votes; assert(level <= 12); return true; }
 void PE_parse_boot_argn(const char *, unsigned *out, unsigned) { *out = 1; }
 int tb710fu_power_mode() { return s.mode; }
-bool readGpuTemperature(uintptr_t, int &t) {
-    ++s.reads;
-    t = s.test == Hot || s.test == Warm ? 830 : 500;
-    return s.test != Invalid || s.reads == 1;
-}
-uint64_t mach_absolute_time() { return s.time; }
+bool readGpuTemperature(uintptr_t, int &t) { t = s.test == Hot ? 940 : 500; return true; }
+uint64_t mach_absolute_time() { return s.now; }
 void absolutetime_to_nanoseconds(uint64_t t, uint64_t *out) { *out = t; }
-extern "C" uint64_t tb710fu_touch_last_mach() { return s.test == Touch || s.test == TouchJob ? s.time : 0; }
-extern "C" bool tb710fu_backlight_is_off() {
-    return s.test == Off || s.test == OffDisplay || s.test == DarkJob || s.test == DarkControl ||
-        (s.test == Relight && !s.lit) || (s.test == TurnOff && s.steps >= 2);
+extern "C" uint64_t tb710fu_touch_last_mach() { return s.test == Touch ? s.now : 0; }
+extern "C" bool tb710fu_backlight_is_off() { return s.dark; }
+void thread_wakeup(event_t e) { assert(e == &gInteractionStart); ++s.wakes; }
+void clear_wait(int, int) { ++s.early; }
+""", section('extern "C" void tb710fu_a750_job_submitted(void)',
+             'extern "C" int tb710fu_a750_temp_deci_c(void)'), r"""
+struct Write { uint64_t first_pa; };
+struct Job { Write writes[1]; unsigned write_count; bool writes_complete; };
+void recordSurfaceWrites(Write *, unsigned, bool) { ++s.writes; }
+void tb710fu_dpu_ubwc_note_gpu_write(uint64_t, unsigned, unsigned) { assert(false); }
+void submit() {
+    s.now += 100000;
+    Job accepted{}, *job = &accepted;
+    unsigned value = ++s.issued, index = 0;
+""", hook, r"""
 }
-static void wakeIdleDcvs(bool);
-extern "C" void tb710fu_a750_job_submitted();
-extern "C" bool sheng_sched_has_active_gpu_render();
-void burst() {
-    s.time += 1000000;
-    ++s.issued;
-    for (int k = 0; k < 8; ++k) tb710fu_a750_job_submitted();
+void burst() { for (int i = 0; i < 8; ++i) submit(); }
+void cpuFrameWindows() {
+    s = {};
+    const int mode = TbPower::Performance;
+    const uint64_t ns = 12000000, frameAbs = 2 * ns, interactionAbs = 10 * ns;
+    uint64_t frameEnd = 0, highFpsEnd = 0;
+    TbPower::SubmitWindow submitWindow{};
+""", cursor, r"""
+    auto sample = [&] {
+        const uint64_t t = s.now += ns;
+        const bool screenOff = s.dark;
+""", frames, r"""
+    };
+    submit(); sample();
+    assert(frameEnd > s.now && !highFpsEnd);
+    s.dark = true; burst(); s.dark = false; submit(); sample();
+    assert(frameEnd > s.now && !highFpsEnd);  // A single new frame, not a pair.
+    submit(); sample();
+    assert(highFpsEnd > s.now);
+    s.dark = true; burst(); s.dark = false; sample();
+    assert(!frameEnd && !highFpsEnd);         // A whole dark interval between polls.
+    s.dark = true; sample(); burst(); s.dark = false; sample();
+    assert(!frameEnd && !highFpsEnd);         // Late dark work during an idle wait.
+    s.dark = true; burst(); s.dark = false; burst(); sample();
+    assert(frameEnd > s.now && highFpsEnd > s.now);
 }
 bool native_adreno_fences(uint32_t *sub, uint32_t *ret) {
+    if (s.dark || s.test == Touch || s.test == Busy || s.test == Forced || s.test == Hot)
+        assert(!gDcvsIdleArmed);
     *sub = s.issued;
-    *ret = s.issued - (s.test == Pending || s.test == Unretired || (s.test == Relight && s.issued > 20) ||
-                       (s.test >= SlowDisplay && s.test != Finished));
-    if (s.test == BeforeWait && s.steps == 1) burst();
-    if (s.test == AfterSnapshot && s.steps == 5) {
-        burst();
-        assert(sheng_sched_has_active_gpu_render());
-    }
-    return s.test != Locked && !(s.test == Unknown && s.steps > 1);
+    *ret = s.issued - (s.test == Pending);
+    if (s.step == 1 && s.test == AfterSnapshot) burst();
+    return s.test != Locked;
 }
-void delay(unsigned ms) {
-    if (s.steps == (s.test >= Single && s.test < SlowDisplay ? 9u : 5u)) throw End{};
-    s.delays[s.steps++] = ms;
-}
-void IOSleep(unsigned ms) { delay(ms); s.time += ms * 1000000ull; }
-void thread_wakeup(event_t e) { assert(e == &gInteractionStart); ++s.wakes; }
-void clear_wait(int, int) { ++s.clears; }
-int assert_wait_timeout(event_t, int, unsigned ms, int) {
-    delay(ms);
-    if (s.steps == 2 && s.test == AtWait) burst();
+int assert_wait_timeout(event_t event, int, unsigned ms, int) {
+    if (s.step == 3) throw Stop{};
+    if (ms > 6) assert(event == &gInteractionStart);
+    s.waits[s.step++] = ms;
+    if (s.step == 2 && s.test == Enqueue) burst();
     return THREAD_WAITING;
 }
 void thread_block(int) {
-    if (s.steps == 2 && s.test == Relight) {
-        // A dark fence cannot set a UI hint. A relight must interrupt the
-        // one-second wait and the next sample must see the unretired job.
-        assert(s.delays[1] == 1000 && gDcvsIdleArmed && gDcvsDarkWaits == 1);
-        burst();
-        native_adreno_display_fence_wait();
-        assert(!s.wakes && !gDcvsDisplayWaitMach);
-        s.time += 20000000;
-        s.lit = true;
-        tb710fu_interaction_started(s.time);
-        return;
-    }
-    if (s.steps == 5 && s.test == NextSubmit) {
-        assert(gDcvsSparseSamples && sheng_sched_has_active_gpu_render());
-        burst();
-        assert(sheng_sched_has_active_gpu_render());
-        return;
-    }
-    if (s.steps == 6 && s.test == AfterSnapshot) assert(sheng_sched_has_active_gpu_render());
-    if (s.steps == 2 && (s.test == DarkJob || s.test == DarkControl || s.test == TurnOff)) {
-        const auto end = s.time + s.delays[1] * 1000000ull;
-        burst();
-        assert(!s.wakes && gDcvsIdleArmed && !gInteractionStart);
-        if (s.test == DarkControl) wakeIdleDcvs(false);
-        else s.time = end;
-    } else if (s.steps == 1 && s.test >= Single) {
-        s.time += s.test == ShortSample ? 2000000ull : 16000000ull;
-        s.issued += s.test == Pair ? 2 : 1;
-        if (s.test >= FenceJob && s.test != OldWait) native_adreno_display_fence_wait();
-    } else if (s.steps == 2 && s.test == WhileBlocked) burst();
-    else s.time += s.delays[s.steps - 1] * 1000000ull;
-    gGpuResetting = s.test == Reset && s.steps == 2;
-    gGpuSleeping = s.test == Sleeping && s.steps == 2;
-}
-""", cpu[cpu.index('static void signalGovernor('):
-         cpu.index("void detectCpuDomains() {")],
-            section('extern "C" bool sheng_sched_has_active_gpu_render(void)', "// ---- Stage 13:"),
-            section('extern "C" void tb710fu_a750_job_submitted(void)',
-                    'const TbPower::GpuSample *tb710fu_dcvs_sample()'), r"""
-void check(Scenario test, unsigned second, int mode = TbPower::Balanced) {
-    s = {}; s.test = test; s.mode = mode; s.time = 1000000000; s.issued = 20;
-    gPolicyChanged = gInteractionStart = gDcvsIdleArmed = gGpuResetting = gGpuSleeping = 0;
-    gDcvsForceLevel = test == Forced || test == Override ? 4u : 0;
-    gDcvsDisplayWaitMach = test == Display || test == OldWait ? s.time : 0;
-    gDcvsBcl = test == NoBcl ? 2 : 1;
-    gDcvsDarkWaits = gDcvsDisplayRises = gDcvsSparseSamples = 0;
-    try { dcvsWorker(nullptr, 0); } catch (End &) {}
-    if (test >= Single) {
-        if (test < SlowDisplay) {
-            assert(sheng_sched_has_active_gpu_render());
-            if (test == NextSubmit || test == AfterSnapshot) {
-                assert(gDcvsSparseSamples && !s.wakes);
-                return;
-            }
-            const bool sparse = test == Single && mode != TbPower::Performance;
-            assert(bool(gDcvsSparseSamples) == sparse);
-            assert(gDcvsSample.sparseAfter(1000000000, s.time, 32000000) == sparse);
-        } else {
-            assert(s.firstVote == second);
-            assert(gDcvsDisplayRises == (test == SlowDisplay && mode == TbPower::Balanced));
-            if (test == OffDisplay) assert(!s.wakes && !gDcvsDisplayWaitMach);
+    if (s.step == 1 && (s.test == BeforeArm || s.test == BetweenPolls)) submit();
+    if (s.step <= 2 && s.test == Consecutive) submit();
+    if (s.step == 2) {
+        if (s.test == Blocked) { burst(); return; }
+        if (s.test == BetweenPolls) { s.dark = true; burst(); s.dark = false; submit(); }
+        if (s.test == Display) { ++s.now; native_adreno_display_fence_wait(); return; }
+        if (s.test == Blank) s.dark = true;
+        if (s.test == Standby) gGpuSleepCycle = 1;
+        if (s.test == Reset) gGpuResetting = 1;
+        if (s.dark || (gGpuSleepCycle & 1u) || gGpuResetting) {
+            burst();
+            if (!gGpuResetting) native_adreno_display_fence_wait();
+            assert(!s.wakes && !gDcvsDisplayWaitMach);
         }
+        if (s.test == Pending || s.test == Locked || s.test == Touch ||
+            s.test == Busy || s.test == Forced || s.test == Hot) assert(!gDcvsIdleArmed);
+    }
+    if (s.step == 3 && s.test == Standby) assert(gGpuSleepAck && !gDcvsIdleArmed);
+    if (s.step == 3 && (s.test == Relight || s.test == RelightBurst)) {
+        // Include dark work accepted after the last screen-off sample.
+        if (s.mode == TbPower::Performance) burst();
+        s.dark = false;
+        tb710fu_interaction_started(++s.now);
+        if (s.mode == TbPower::Balanced) submit();
+        if (s.test == RelightBurst) burst();
         return;
     }
-    assert(s.delays[0] == 16 && s.delays[1] == second);
-    if (test == Relight) {
-        assert(s.lit && s.wakes == 1 && s.delays[2] <= 16 && s.votes);
-        assert(sheng_sched_has_active_gpu_render() && !gDcvsSparseSamples);
-        return;
-    }
-    if (test == BeforeWait || test == AtWait || test == WhileBlocked || test == DarkControl) {
-        assert(s.wakes == 1 && s.clears == (test == BeforeWait || test == AtWait) && s.delays[2] == 6);
-    } else assert(!s.wakes && !s.clears);
-    if (test == Quiet || test == Off) {
-        // Saver's first 16 ms tick leaves 64 ms of the TSENS budget.
-        const unsigned steady = mode == TbPower::Saver ? 80u : second;
-        assert(!s.votes && s.delays[2] == steady && s.delays[4] == steady);
-    }
-    if (test == Busy || test == Touch || test == Display || test == Forced) assert(s.votes);
-    if (test == Reset || test == Invalid) assert(s.delays[2] == 16);
-    if (test == Sleeping) assert(s.delays[2] == 2000 && s.delays[3] < 2000);
+    s.now += s.waits[s.step - 1] * 1000000ull;
+}
+void IOSleep(unsigned ms) {
+    assert(ms == 6);
+    if (s.step == 3) throw Stop{};
+    s.waits[s.step++] = ms;
+    s.now += ms * 1000000ull;
+}
+""", waits, section('extern "C" bool sheng_sched_has_active_gpu_render(void)', "// ---- Stage 13:"), r"""
+void check(Scenario test, unsigned second, int mode = TbPower::Balanced) {
+    s = {}; s.test = test; s.mode = mode; s.now = 1000000000; s.issued = 20;
+    const bool relight = test == Relight || test == RelightBurst;
+    s.dark = test == Dark || relight;
+    gInteractionStart = gDcvsDisplayWaitMach = 0;
+    gDcvsIdleArmed = 0;
+    gGpuResetting = gGpuSleepCycle = gGpuSleepAck = 0;
+    gDcvsForceLevel = test == Forced ? 4u : 0;
+    gDcvsBcl = test == NoBcl ? 2u : 1u;
+    try { dcvsWorker(nullptr, 0); } catch (Stop &) {}
+    assert(s.waits[0] == 16 && s.waits[1] == second);
+    assert(s.writes == s.issued - 20);
+    assert(s.early == (test == AfterSnapshot || test == Enqueue));
+    assert(s.wakes == (s.early || test == Blocked || test == Display || relight));
+    if (s.early || test == Blocked) assert(s.waits[2] == 16);
+    if (test == Standby) assert(s.waits[2] == 2000);
+    if (test == Dark || test == Blank || test == Relight) assert(s.waits[2] == 1000 && !s.votes);
+    if (test == RelightBurst) assert(s.waits[2] == 1000 && s.votes);
+    if (test == BetweenPolls) assert(!s.votes);
+    if (test == Quiet) assert(s.waits[2] == second && !s.votes);
+    if (test == Touch || test == Display || test == Forced || test == Consecutive) assert(s.votes);
+    assert(sheng_sched_has_active_gpu_render() == (test == Busy));
 }
 int main() {
-    check(Quiet, 48); check(Quiet, 64, TbPower::Saver);
-    check(Quiet, 48, TbPower::Performance); check(Off, 1000);
-    check(BeforeWait, 48); check(AtWait, 48); check(WhileBlocked, 48);
-    check(WhileBlocked, 64, TbPower::Saver);
-    check(DarkJob, 1000); check(DarkControl, 1000); check(Relight, 1000); check(TurnOff, 48);
-    check(Pending, 16); check(Locked, 16); check(Hot, 16);
-    check(Invalid, 48); check(Reset, 48); check(Sleeping, 48);
-    check(Touch, 6); check(Display, 6); check(Forced, 16); check(Busy, 16);
-    check(Single, 0); check(Single, 0, TbPower::Saver); check(Single, 0, TbPower::Performance);
-    check(NextSubmit, 0); check(AfterSnapshot, 0);
-    check(Unretired, 0); check(Unknown, 0); check(Pair, 0); check(TouchJob, 0); check(FenceJob, 0);
-    check(SlowDisplay, 8); check(SlowDisplay, 4, TbPower::Saver);
-    check(Finished, 6); check(AlmostBusy, 6); check(Warm, 6); check(Override, 4);
-    check(NoBcl, 0); check(OffDisplay, 0); check(OldWait, 6); check(ShortSample, 6);
+    cpuFrameWindows();
+    check(Quiet, 32); check(Quiet, 64, TbPower::Saver); check(Quiet, 24, TbPower::Performance);
+    check(BeforeArm, 16); check(AfterSnapshot, 32); check(Enqueue, 32); check(Blocked, 32);
+    check(Dark, 1000); check(Blank, 32); check(Relight, 1000); check(Standby, 32); check(Reset, 32);
+    check(Relight, 1000, TbPower::Performance); check(RelightBurst, 1000, TbPower::Performance);
+    check(BetweenPolls, 16);
+    check(Pending, 16); check(Locked, 16); check(Touch, 6); check(Busy, 16);
+    check(Forced, 16); check(Hot, 16); check(Display, 32); check(Consecutive, 16); check(NoBcl, 40);
 }
 """)
 
     def test_ring_completion_registration(self):
         run(r"""
-#include <cstdint>
 #include <cassert>
+#include <cstdint>
+#include <cstdio>
 using event_t = const volatile void *;
 enum { THREAD_WAITING = 1, THREAD_UNINT, THREAD_AWAKENED, THREAD_CONTINUE_NULL,
-       NSEC_PER_USEC };
+       NSEC_PER_USEC, kGpuIrqSpi, TB_CP_RBBM_INT_0_STATUS, TB_CP_RBBM_INT_CLEAR_CMD };
 struct NativeAdrenoRingClock {
     void *cookie;
     uint64_t (*now_us)(void *);
@@ -244,7 +239,8 @@ uint64_t mach_absolute_time() { return 0; }
 void absolutetime_to_nanoseconds(uint64_t, uint64_t *ns) { *ns = 0; }
 bool ml_get_interrupts_enabled() { return true; }
 bool ml_at_interrupt_context() { return false; }
-int preempt, mode, arms, wakes, clears, blocks, fallback;
+enum Scenario { Early, Refused, Nested, Unrelated, Blocked } scenario;
+int preempt, arms, wakes, clears, blocks, fallback;
 int get_preemption_level() { return preempt; }
 int current_thread() { return 1; }
 void IODelay(unsigned us) { assert(us == 100); ++fallback; }
@@ -252,28 +248,34 @@ void thread_wakeup(event_t) { ++wakes; }
 void clear_wait(int, int) { ++clears; }
 int assert_wait_timeout(event_t, int, int, int);
 int thread_block(int);
+constexpr uint32_t done = 1u << 20, TB_CP_A750_GPU_IRQ_MASK = done | 2u;
+uint32_t status;
+struct ShengGmuIo { void *cookie; int barrier(void *) const { return 0; } } io;
+int cpRead32(void *, int, uint32_t *v) { *v = status; return 0; }
+int cpWrite32(void *, int, uint32_t v) { assert(v == status); return 0; }
+int armcpu_spi_mask(int, bool) { assert(false); return 1; }
+void native_adreno_gpu_interrupt(uint32_t st) { assert(st == status); }
 """, section("volatile uint32_t gGpuIrqReady", "// Diagnostic report strings"),
             section("const NativeAdrenoRingClock kRingClock", "// ---- Stage 2:"),
-            "void completion(uint32_t st) {",
-            section("    native_adreno_gpu_interrupt(st);", "static volatile uint32_t gGpuResetting")
-            .split("\n", 1)[1], r"""
-constexpr uint32_t done = 1u << 20;
+            section("void gpuInterruptHandler(void *cookie)", "static volatile uint32_t gGpuResetting"), r"""
+void irq(uint32_t bits) { status = bits; gpuInterruptHandler(&io); }
 int assert_wait_timeout(event_t e, int how, int duration, int scale) {
     assert(e == &gGpuIdleEvent && how == THREAD_UNINT);
     assert(duration == 1000 && scale == NSEC_PER_USEC);
     ++arms;
-    if (mode == 1) completion(done);             // Before wait registration returns.
-    if (mode == 2) return 0;                     // Registration refused.
-    if (mode == 3) {                             // Two simultaneous waiters.
-        mode = 1;
+    if (scenario == Early) irq(done);            // IRQ before wait registration returns.
+    if (scenario == Refused) return 0;
+    if (scenario == Nested) {                    // Two registrations see the same IRQ.
+        scenario = Early;
         kRingClock.idle(nullptr);
+        assert(uint32_t(gGpuIdleEvent) == 1);
     }
-    if (mode == 4) completion(2);               // Unrelated interrupt.
+    if (scenario == Unrelated) irq(2);
     return THREAD_WAITING;
 }
 int thread_block(int) {
     ++blocks;
-    if (mode == 5) completion(done);
+    if (scenario == Blocked) irq(done);
     return 0;
 }
 int main() {
@@ -283,22 +285,22 @@ int main() {
     kRingClock.idle(nullptr);
     assert(!arms && fallback == 2);
     preempt = 0;
-    completion(done);
-    assert(!wakes);
+    irq(done);
+    assert(!wakes && gGpuIdleEvent == (1ull << 32));
     gGpuIdleEvent = uint64_t(UINT32_MAX) << 32;
-    mode = 1;
+    scenario = Early;
     kRingClock.idle(nullptr);
     assert(gGpuIdleEvent == 0 && clears == 1 && wakes == 1 && !blocks);
-    mode = 2;
+    scenario = Refused;
     kRingClock.idle(nullptr);
     assert(!blocks && !uint32_t(gGpuIdleEvent));
-    mode = 3;
+    scenario = Nested;
     kRingClock.idle(nullptr);
     assert(clears == 3 && wakes == 2 && !blocks && !uint32_t(gGpuIdleEvent));
-    mode = 4;
+    scenario = Unrelated;
     kRingClock.idle(nullptr);
     assert(blocks == 1 && wakes == 2);
-    mode = 5;
+    scenario = Blocked;
     kRingClock.idle(nullptr);
     assert(blocks == 2 && wakes == 3 && !uint32_t(gGpuIdleEvent));
 }

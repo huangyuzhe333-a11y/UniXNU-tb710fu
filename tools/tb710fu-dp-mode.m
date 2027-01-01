@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // clang -O2 -framework CoreGraphics -framework CoreFoundation tb710fu-dp-mode.m -o dp-mode
-// dp-mode [list | 1920x1080@120 | 2560x1440@120 | 3840x2160@60]
+// dp-mode [list | 1920x1080@120 | 2560x1440@120 | 3840x2160@60 | exclusive-120]
 // Only existing physical modes on the single external display. No EDID overrides.
 #include <CoreGraphics/CoreGraphics.h>
 #include "tb710fu-touch-suite/TB710FUDisplay.h"
 #include <math.h>
+#include <dlfcn.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <errno.h>
+extern char **environ;
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -55,13 +60,13 @@ static bool current(CGDirectDisplayID d, CGDisplayModeRef expected) {
     return same;
 }
 
-static CGError apply(CGDirectDisplayID d, CGDisplayModeRef m) {
+static CGError apply(CGDirectDisplayID d, CGDisplayModeRef m, CGConfigureOption scope) {
     CGDisplayConfigRef c = NULL;
     CGError err = CGBeginDisplayConfiguration(&c);
     if (err) return err;
     err = CGConfigureDisplayWithDisplayMode(c, d, m, NULL);
     if (err) { CGCancelDisplayConfiguration(c); return err; }
-    return CGCompleteDisplayConfiguration(c, kCGConfigureForSession);
+    return CGCompleteDisplayConfiguration(c, scope);
 }
 
 static int preview(CGDirectDisplayID d, CGDisplayModeRef old, CGDisplayModeRef next) {
@@ -70,7 +75,7 @@ static int preview(CGDirectDisplayID d, CGDisplayModeRef old, CGDisplayModeRef n
     signal(SIGINT, cancel); signal(SIGHUP, cancel); signal(SIGTERM, cancel);
     signal(SIGPIPE, SIG_IGN);
     if (external() != d || !current(d, old) || interrupted) return 3;
-    CGError err = apply(d, next);
+    CGError err = apply(d, next, kCGConfigureForSession);
     if (err) { fprintf(stderr, "CoreGraphics rejected the change (%d).\n", err); return 4; }
     // Keep only with explicit confirmation. Don't revert a later manual change
     // or issue a global reset, which would also change the built-in panel.
@@ -87,14 +92,101 @@ static int preview(CGDirectDisplayID d, CGDisplayModeRef old, CGDisplayModeRef n
         fputs("Display changed or unavailable. No further write; check current mode.\n", stderr);
         return 5;
     }
-    if (apply(d, old) || !current(d, old)) { fputs("Restore not confirmed.\n", stderr); return 6; }
+    if (apply(d, old, kCGConfigureForSession) || !current(d, old)) { fputs("Restore not confirmed.\n", stderr); return 6; }
     puts("Original mode restored.");
     return 0;
 }
 
+// The foreground session owns both the CG configuration and the kernel
+// lease. Only the narrow sysctl command runs with administrator privileges.
+static int lease(void) {
+    int value = -1;
+    size_t n = sizeof(value);
+    return sysctlbyname("kern.tb710fu_dp_exclusive", &value, &n, NULL, 0) ||
+           n != sizeof(value) ? -1 : value;
+}
+
+static bool request(int state) {
+    char arg[64];
+    snprintf(arg, sizeof(arg), "kern.tb710fu_dp_exclusive=%d", state);
+    char *args[] = {"sudo", "-n", "/usr/sbin/sysctl", "-q", "-w", arg, NULL};
+    pid_t pid;
+    if (posix_spawn(&pid, "/usr/bin/sudo", NULL, NULL, args, environ)) return false;
+    int status;
+    while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return false;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static bool solo(CGDirectDisplayID d) {
+    CGDirectDisplayID ids[2];
+    uint32_t n = 0;
+    return !CGGetActiveDisplayList(2, ids, &n) && n == 1 && ids[0] == d &&
+        CGDisplayIsMain(d) && !CGDisplayIsInMirrorSet(d);
+}
+
+typedef CGError (*SetEnabled)(CGDisplayConfigRef, CGDirectDisplayID, bool);
+static bool panelState(SetEnabled enable, CGDirectDisplayID panel, bool on) {
+    CGDisplayConfigRef c = NULL;
+    if (CGBeginDisplayConfiguration(&c)) return false;
+    if (enable(c, panel, on)) { CGCancelDisplayConfiguration(c); return false; }
+    return !CGCompleteDisplayConfiguration(c, kCGConfigureForAppOnly);
+}
+
+static int exclusive(CGDirectDisplayID d, CGDisplayModeRef old, CGDisplayModeRef next) {
+    SetEnabled enable = (SetEnabled)dlsym(RTLD_DEFAULT, "CGSConfigureDisplayEnabled");
+    const CGDirectDisplayID panel = tb710fuBuiltinDisplayID();
+    if (!enable || !panel || panel == d || !isatty(STDIN_FILENO) || !CGDisplayIsActive(panel) ||
+        !CGDisplayIsMain(panel) || CGDisplayIsInMirrorSet(panel) || lease() != 0 ||
+        CGDisplayModeGetPixelWidth(old) != 3840 || CGDisplayModeGetPixelHeight(old) != 2160 ||
+        !(fabs(CGDisplayModeGetRefreshRate(old) - 60.) < .5)) {
+        fputs("Need the active built-in main display, direct 4K60 and an idle lease.\n", stderr);
+        return 3;
+    }
+    signal(SIGINT, cancel); signal(SIGHUP, cancel); signal(SIGTERM, cancel); signal(SIGPIPE, SIG_IGN);
+    if (interrupted || external() != d || !current(d, old) || !request(1)) {
+        fputs("Cannot arm DSC. Check receiver capabilities and run sudo -v first.\n", stderr);
+        return 4;
+    }
+    bool changed = false;
+    int result = 4;
+    if (!interrupted && lease() == 1 && panelState(enable, panel, false)) {
+        for (int i = 0; !interrupted && !solo(d) && i < 30; ++i) usleep(50000);
+        if (!interrupted && solo(d) && current(d, old) && lease() == 1) {
+            changed = !apply(d, next, kCGConfigureForAppOnly);
+        }
+    }
+    if (changed && !interrupted && solo(d) && current(d, next) && lease() == 2) {
+        puts("4K120 trial: type y then Return within 8s to stay. Return again to exit.");
+        fflush(stdout);
+        char reply[16];
+        struct pollfd fd = {STDIN_FILENO, POLLIN, 0};
+        if (poll(&fd, 1, 8000) > 0 && (fd.revents & POLLIN) &&
+            read(STDIN_FILENO, reply, sizeof(reply)) == 2 && !memcmp(reply, "y\n", 2)) {
+            while (!interrupted && solo(d) && current(d, next) && request(3) && lease() == 3) {
+                if (poll(&fd, 1, 4500) != 0) break;
+            }
+        }
+        result = 0;
+    }
+    // Restore the wire first. App-only settings also unwind on process death;
+    // the independent DP worker expires an abandoned or stalled lease.
+    if (CGDisplayIsOnline(d) && current(d, next)) (void)apply(d, old, kCGConfigureForAppOnly);
+    if (lease() > 0) (void)request(0);
+    if (!CGDisplayIsActive(panel)) (void)panelState(enable, panel, true);
+    for (int i = 0; i < 50 && (!CGDisplayIsActive(panel) || lease() > 0); ++i) usleep(50000);
+    if (!CGDisplayIsActive(panel) || lease() != 0 || (CGDisplayIsOnline(d) && !current(d, old))) {
+        fputs("Restore not confirmed. Disconnect DP and check the panel.\n", stderr);
+        return 6;
+    }
+    if (result) fputs("Trial refused. Check kern.tb710fu_dp_receiver.\n", stderr);
+    else puts("Trial ended; panel active.");
+    return result;
+}
+
 int main(int argc, char **argv) {
-    if (argc > 2) { fputs("Usage: dp-mode [list | WIDTHxHEIGHT@HZ]\n", stderr); return 2; }
+    if (argc > 2) { fputs("Usage: dp-mode [list | WIDTHxHEIGHT@HZ | exclusive-120]\n", stderr); return 2; }
     const bool list = argc == 1 || !strcmp(argv[1], "list");
+    const bool trial = !list && !strcmp(argv[1], "exclusive-120");
     const CGDirectDisplayID d = external();
     if (!d) { fputs("Need one active, unmirrored TB710FU DP display.\n", stderr); return 3; }
     CFArrayRef modes = CGDisplayCopyAllDisplayModes(d, NULL);
@@ -108,10 +200,13 @@ int main(int argc, char **argv) {
         if (!nativeMode(m, label)) continue;
         if (list) printf("%c %-18s %.3f Hz\n", CGDisplayModeGetIODisplayModeID(old) ==
                          CGDisplayModeGetIODisplayModeID(m) ? '*' : ' ', label, CGDisplayModeGetRefreshRate(m));
-        else if (!strcmp(label, argv[1])) { next = m; ++hits; }
+        else if (!strcmp(label, "3840x2160@120") ? trial : (!trial && !strcmp(label, argv[1]))) {
+            next = m; ++hits;
+        }
     }
     int rc = 0;
     if (!list && hits != 1) { fputs("Missing or ambiguous mode. Run dp-mode list.\n", stderr); rc = 2; }
+    else if (trial) rc = exclusive(d, old, next);
     else if (!list) rc = preview(d, old, next);
     CGDisplayModeRelease(old);
     CFRelease(modes);

@@ -402,6 +402,20 @@ int Tb710fuAudioDevice::fetchCapture(uint32_t chunk)
 extern "C" void tb710fu_audio_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuAudioService.cpp");
 extern "C" int tb710fu_cdc_smmu_settled(void) __attribute__((weak_import));
 
+static Tb710fuAudioDevice *gAudioDevice = nullptr;
+
+extern "C" void tb710fu_audio_sleep_suspend(void)
+{
+    Tb710fuAudioDevice *dev = __atomic_load_n(&gAudioDevice, __ATOMIC_ACQUIRE);
+    if (dev) dev->sleepSuspend();
+}
+
+extern "C" void tb710fu_audio_sleep_resume(void)
+{
+    Tb710fuAudioDevice *dev = __atomic_load_n(&gAudioDevice, __ATOMIC_ACQUIRE);
+    if (dev) dev->sleepResume();
+}
+
 static void startStreamingAudio(void *context, wait_result_t)
 {
     auto *device = static_cast<Tb710fuAudioDevice *>(context);
@@ -442,6 +456,7 @@ extern "C" void tb710fu_audio_start(void)
         printf("TB710FU audio: stage %u did not come up; see native_tb710fu_audio_stats and the text buffer\n", stage);
         return;
     }
+    __atomic_store_n(&gAudioDevice, device, __ATOMIC_RELEASE);
     if (device->options.stage == Tb710fuAudioStreaming) {
         // The ACF can come from the boot addon. Do amplifier setup above,
         // before launchd releases it, and leave the DSP DMA work to this thread.

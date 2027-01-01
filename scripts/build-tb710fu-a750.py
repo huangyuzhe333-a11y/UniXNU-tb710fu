@@ -376,8 +376,8 @@ def main() -> None:
         '    if(status)return poison();\n',
         '    recordSurfaceWrites(job->writes,job->write_count,job->writes_complete);\n':
             '    recordSurfaceWrites(job->writes,job->write_count,job->writes_complete);\n'
-            '    tb710fu_a750_job_submitted();\n'
-            '    for(uint8_t k=0;k<job->write_count;++k) tb710fu_dpu_ubwc_note_gpu_write(job->writes[k].first_pa,value,uint32_t(index));\n',
+            '    for(uint8_t k=0;k<job->write_count;++k) tb710fu_dpu_ubwc_note_gpu_write(job->writes[k].first_pa,value,uint32_t(index));\n'
+            '    tb710fu_a750_job_submitted();\n',
     }
     # The current Adreno740 source already carries the single-ring fence
     # numbering fix in its upstream implementation. Do not require the old

@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
  * TB710FU (SM8650) DPU 10.0 INTF_0 -> mdss_dp0 independent external display pipeline.
  *
- * Uses strictly non-overlapping DPU blocks from the internal 4-pipe dual-DSI panel:
+ * Ordinary streams use non-overlapping blocks. Only an explicit 4HS lease
+ * after confirmed dual-DSI stop may borrow LM/PP/DSC0..3 (Tb710fuDpQuad.h).
  *   Internal 4-pipe panel: CTL_0, LM_0..3 (0x44000..0x47000), PP_0..3 (0x69000..0x6c000),
  *                          INTF_1/2 (0x35000/0x36000), VIG0..3 / DMA0..1.
  *   External DP0:          CTL_4 (0x19000), INTF_0 (0x34000, 1 or 2 px/clk),
@@ -16,6 +17,7 @@
 
 #include <pexpert/pexpert.h>
 #include "../Tb710fuDpApi.h"
+#include "Tb710fuDpDsc.h"
 
 namespace DpScanout {
 
@@ -252,7 +254,7 @@ struct State {
     bool detachLatched;
     bool ctlResetPending;
     uint8_t stopTimeoutLogged;
-    bool dual;
+    bool dual, quad;
     bool legacyPorch;
     bool localSplit;
     Layout requestedLayout;
@@ -534,6 +536,8 @@ static PixelDiag pixelDiag() {
     return p;
 }
 
+#include "Tb710fuDpQuad.h"
+
 /* Two-stage DPU teardown (adapted from UniXNU-sheng PR #335):
  *   Stage 1 (with pixel0_clk & INTF_0 still running): detach the source pipes and LM4/5
  *     while keeping CTL_INTF_ACTIVE / CTL_INTF_MASTER intact so the next VSync
@@ -563,6 +567,7 @@ static bool stop() {
         gScanout.ctlResetPending = false;
         gScanout.stopTimeoutLogged = 0u;
 
+        if (gScanout.quad) Quad::layers(false);
         wr(kLmMisr, 0u);
         if (gScanout.dual) {
             wr(kRightMisr, 0u);
@@ -596,7 +601,7 @@ static bool stop() {
             const uint32_t detachFlush = retiring | gScanout.pipe.flush | kCtlFlushLm4 | kCtlFlushCtl |
                                          kCtlFlushMerge3d | kCtlFlushIntf | kCtlFlushPeriph |
                                          (gScanout.dual ? (kCtlFlushDma5 | kCtlFlushLm5) : 0u);
-            wr(kCtl4 + kCtlFlush, detachFlush);
+            wr(kCtl4 + kCtlFlush, detachFlush | (gScanout.quad ? Quad::pipes | Quad::commonFlush : 0u));
         } else {
             gScanout.detachLatched = true;
         }
@@ -668,6 +673,10 @@ static bool stop() {
     }
     wr(kIntf0 + kIntfMux, 0x000f000fu); /* unbind INTF_0 */
 
+    if (gScanout.quad) {
+        Quad::restore();
+        gScanout.quad = false;
+    }
     // The old frame can remain in flight across a source change. Retire
     // slot 12 only after detach, INTF idle and CTL reset have all completed.
     if (gScanout.bars.memory) {
@@ -799,6 +808,7 @@ static bool routeSettled() {
     auto &s = gScanout;
     if (!isActive() || isStopping() || flushPending() ||
         (s.repairing && frameCount() == s.repairFrame)) return false;
+    if (s.quad) return Quad::settled(); // never replay the dual-pipe topology here
     const uint32_t fault = routeFaults();
     if (!fault) {
         s.repairing = false;
@@ -818,7 +828,7 @@ static bool routeSettled() {
 }
 
 static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool solidBlack,
-                  bool singlePixel = false, Layout restore = Single, bool legacyPorch = false) {
+                  bool singlePixel = false, Layout restore = Single, bool legacyPorch = false, bool quad = false) {
     const uint32_t w = m.h_active;
     const uint32_t h = m.v_active;
     if (w < 640u || h < 480u || w > 3840u || h > 2160u) return false;
@@ -828,7 +838,9 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
         (uint64_t)stride * h > (32ull << 20)) return false;
     if (!ensureMapped()) return false;
 
-    const bool dual = w > 2560u || restore != Single;
+    if (quad && (w != DpDsc::width || h != DpDsc::height || m.pixel_clock_khz != 1188000 ||
+                 m.timing_key != 118 || singlePixel || legacyPorch)) return false;
+    const bool dual = !quad && (w > 2560u || restore != Single);
     if (isActive() && !stop()) {
         printf("TB710FU DP Scanout: start refused while previous stop pending\n");
         return false;
@@ -862,6 +874,8 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
     gScanout.creqLut1   = rd(kSsppVig0 + kSsppCreqLut1);
     gScanout.clkCtrl    = rd(kSsppVig0 + kSsppClkCtrl);
 
+    if (quad && !Quad::borrow()) return false;
+    gScanout.quad = quad;
     gScanout.safeIova = iova;
     const uint32_t effIova = iova;
     const uint32_t effStride = stride;
@@ -879,7 +893,8 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
     gScanout.dock = dock;
     gScanout.requestedPipe = pipe.id;
     if (dock) captureInherited(pipe);
-    programPipe(pipe.base, 0u, sliceW, w, h, effIova, effStride, useBlack);
+    if (quad) Quad::submit(effIova, effStride, useBlack);
+    else programPipe(pipe.base, 0u, sliceW, w, h, effIova, effStride, useBlack);
     if (dual) {
         programPipe(kSsppDma5, sliceW, w - sliceW, w, h, effIova, effStride, useBlack);
     }
@@ -894,7 +909,7 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
     const uint32_t actVEnd = t.vStart + h * t.total - 1u;
     const uint32_t polCtl     = ((uint32_t)(m.v_sync_neg & 1u) << 1) | (uint32_t)(m.h_sync_neg & 1u);
 
-    wr(kIntf0 + kIntfMux, 0x000f0004u); /* PINGPONG_4 -> INTF_0 */
+    wr(kIntf0 + kIntfMux, quad ? 0x000f0000u : 0x000f0004u);
     wr(kIntf0 + kIntfHsyncCtl, (t.total << 16) | t.sync);
     wr(kIntf0 + kIntfVsyncPerF0, vTotal * t.total);
     wr(kIntf0 + kIntfVsyncPwF0, (uint32_t)m.v_sync_width * t.total);
@@ -916,7 +931,14 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
     wr(kIntf0 + kIntfDispDataHctl, t.hctl);
     wr(kIntf0 + kIntfActDataHctl, 0u);
 
-    commitRoute(pipe, dual, w, h, 0u);
+    if (quad) {
+        const uint32_t start = t.hctl & 0xffffu;
+        const uint32_t data = ((start + DpDsc::dto) << 16) | start;
+        wr(kIntf0 + kIntfConfig2, 0x01001011u);
+        wr(kIntf0 + kIntfDispDataHctl, data);
+        wr(kIntf0 + kIntfActDataHctl, data);
+        Quad::commit();
+    } else commitRoute(pipe, dual, w, h, 0u);
     // Clear the previous epoch and arm underrun reporting before the first line.
     tb710fu_ext_vblank_enable(true);
     wr(kIntf0 + kIntfTimingEn, 1u);
@@ -939,7 +961,8 @@ static bool start(const Tb710fuDpTiming &m, uint32_t iova, uint32_t stride, bool
     __atomic_store_n(&gScanout.stopping, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gScanout.active, 1u, __ATOMIC_RELEASE);
 
-    printf("TB710FU DP Scanout: CTL_4/LM_4%s/DMA%u%s/INTF_0 active %ux%u@%uHz (iova=0x%x blk=%d pctl=0x%x)\n",
+    if (quad) printf("TB710FU DP Scanout: CTL_4/LM0-3/DMA2-5/DSC0-3/INTF_0 active 3840x2160@120Hz\n");
+    else printf("TB710FU DP Scanout: CTL_4/LM_4%s/DMA%u%s/INTF_0 active %ux%u@%uHz (iova=0x%x blk=%d pctl=0x%x)\n",
            dual ? "+5" : "", pipe.id, dual ? "+5" : "", w, h, m.refresh_hz,
            iova, useBlack ? 1 : 0, gScanout.panelCtlMask);
     return true;
@@ -979,6 +1002,20 @@ static bool flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height
         }
     }
     const bool solidFill = solidBlack || source == kSolid;
+    if (gScanout.quad) {
+        for (unsigned i = 0; i < 4; ++i)
+            if (rd(Quad::base(i)+kSsppErrStatus) & 0x7fffffffu) ++gScanout.dmaErrs;
+        Quad::submit(effIova, effStride, solidFill);
+        if (surface && !solidFill && gScanout.firstContent) Quad::commit();
+        else wr(kCtl4+kCtlFlush, Quad::pipes | Quad::mixers | kCtlFlushCtl);
+        gScanout.curIova = effIova;
+        gScanout.curStride = effStride;
+        gScanout.solid = solidFill;
+        if (surface && !solidFill) gScanout.firstContent = false;
+        __atomic_fetch_add(&gScanout.liveFlips, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_sub(&gScanout.inFlip, 1u, __ATOMIC_SEQ_CST);
+        return true;
+    }
     // Apply a layout request only on the next backed, nonblank swap. Guard
     // at commit as well as at sysctl time: an internal CRTC may have moved.
     auto &s = gScanout;

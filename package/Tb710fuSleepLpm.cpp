@@ -26,6 +26,7 @@ IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), v
 IOReturn armcpu_spi_mask(uint32_t intid, bool masked);
 int tb710fu_battery_usb_probe(uint32_t op, uint32_t prop, uint32_t val) __attribute__((weak_import));
 size_t tb710fu_battery_usb_probe_status(char *buf, size_t cap) __attribute__((weak_import));
+int tb710fu_adsp_smem_peek(uint16_t remote, uint16_t item, uint32_t *words, uint32_t count) __attribute__((weak_import));
 extern volatile uint32_t armcpu_sleep_deep[8];
 }
 
@@ -36,8 +37,12 @@ constexpr uint32_t kStatsSize = 0x400u;
 constexpr uint64_t kRscBase = 0x17a20000ULL;
 constexpr uint64_t kRscSize = 0x10000ULL;
 constexpr uint32_t kRscTcs = 0xd00u;
+constexpr uint32_t kRscCtlDataHi = 0x38u; // RSC_DRV_CTL_TCS_DATA_HI (bit 31 = valid)
+constexpr uint32_t kRscCtlDataLo = 0x40u; // RSC_DRV_CTL_TCS_DATA_LO
 constexpr uint64_t kCmdDbBase = 0x81c60000ULL;
 constexpr uint32_t kCmdDbSize = 0x20000u;
+constexpr uint64_t kUfsHcPhys = 0x01d84000ULL;
+constexpr uint64_t kUfsGccPhys = 0x00177000ULL;
 
 // SM8650 SPMI PMIC Arbiter v7 (live.dts spmi@c42d000) + PDC (pdc@b220000)
 constexpr uint64_t kSpmiCore = 0x0c400000ULL;
@@ -121,15 +126,49 @@ bool gRpmhInited = false;
 bool gRpmhReady = false;
 uint32_t gCmdDbFoundBus = 0u;
 uint32_t gCmdDbFoundRail = 0u;
+SleepVoteTable gDdrTable = {};
 SleepVoteTable gBusTable = {};
 SleepVoteTable gFullTable = {};
+uint32_t gWakeKnownCount = 0u;
 
 volatile int gSleepDepth = 3;       // 0..3 (default 3 = Cluster-E3 0x0100c344)
 volatile int gSleepWakeIrq = 0;     // 0=off, 1=INTID 513 (PMIC0), 2=INTID 240 (TLMM)
-volatile int gSleepRpmhMode = 0;    // 0=off (safe default), 1=DDR bus BCMs, 2=full bus+rails
+volatile int gSleepRpmhMode = 1;    // 0=off, 1=DDR (MC0/SH0/ACV, verified), 2=all buses, 3=buses+rails
+volatile int gSleepUfsMode = 2;     // 0=off, 1=Hibern8, 2=Hibern8 + SM8650 GCC UFS clock gate (verified)
 volatile int32_t gLastOsiRc = 0;
 volatile int32_t gLastVotesRc = 0;
 volatile uint32_t gVotesActive = 0u;
+volatile uint32_t gAdspWaitMs = 0u;
+volatile uint32_t gAdspAwakeMask = 0u;
+volatile int32_t gUfsParkRc = 1;
+volatile int32_t gUfsUnparkRc = 1;
+volatile uint32_t gUfsLinkAfter = 0u;
+
+// SM8650 UFS Hibern8 + GCC UFS clock park state (verified from Linux gcc-sm8650.c & ufshcd.c)
+struct UfsBranch { uint16_t cbcr; uint16_t mux; };
+constexpr UfsBranch kSm8650UfsBranches[] = {
+    {0x068u, 0u},      // gcc_ufs_phy_unipro_core_clk
+    {0x02cu, 0x064u},  // gcc_ufs_phy_rx_symbol_0_clk (+ mux)
+    {0x0ccu, 0x0e0u},  // gcc_ufs_phy_rx_symbol_1_clk (+ mux)
+    {0x028u, 0x054u},  // gcc_ufs_phy_tx_symbol_0_clk (+ mux)
+    {0x074u, 0u},      // gcc_ufs_phy_ice_core_clk
+    {0x018u, 0u},      // gcc_ufs_phy_axi_clk
+    {0x0e4u, 0u},      // gcc_aggre_ufs_phy_axi_clk
+    {0x024u, 0u},      // gcc_ufs_phy_ahb_clk (last off, first on)
+};
+constexpr uint32_t kUfsBranchCount = sizeof(kSm8650UfsBranches) / sizeof(kSm8650UfsBranches[0]);
+
+IOMemoryMap *gUfsHcMap = nullptr;
+volatile uint8_t *gUfsHcVa = nullptr;
+IOMemoryMap *gUfsGccMap = nullptr;
+volatile uint8_t *gUfsGccVa = nullptr;
+struct UfsParkState {
+    uint32_t ie, ahit;
+    uint32_t cbcr[kUfsBranchCount];
+    uint32_t mux[kUfsBranchCount];
+    bool parked;
+    bool clksGated;
+} gUfsState = {};
 
 // PMK8550 PON (0x013 bit 7) + RTC (0x061) + ALARM (0x062 bit 1) hardware wake IRQ state
 struct PmicSrc {
@@ -473,6 +512,7 @@ bool ensureRpmhInited() {
         {"cx.lvl",  0u, 6u},
     };
 
+    gDdrTable.clear();
     gBusTable.clear();
     gFullTable.clear();
     gCmdDbFoundBus = 0u;
@@ -480,7 +520,8 @@ bool ensureRpmhInited() {
     for (const auto &b : kBuses) {
         const uint32_t addr = findCmdDbAddr(copy, kCmdDbSize, b.name);
         if (addr) {
-            if (b.ddrOnly) (void)gBusTable.add(addr, kVoteNone, b.wake);
+            if (b.ddrOnly) (void)gDdrTable.add(addr, kVoteNone, b.wake);
+            (void)gBusTable.add(addr, kVoteNone, b.wake);
             if (gFullTable.add(addr, kVoteNone, b.wake) >= 0) ++gCmdDbFoundBus;
         }
     }
@@ -491,7 +532,7 @@ bool ensureRpmhInited() {
         }
     }
     IOFreeData(copy, kCmdDbSize);
-    if (gBusTable.count == 0u) return false;
+    if (gDdrTable.count == 0u) return false;
 
     if (gRscMap && gRscVa) {
         gRpmhReady = true;
@@ -505,6 +546,192 @@ bool ensureRpmhInited() {
     gRscLayout = qcom_rsc_layout(rd32(gRscVa, 0u));
     gRpmhReady = true;
     return true;
+}
+
+inline uint64_t qtimerTicks() {
+    uint64_t t = 0u;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t));
+    return t;
+}
+
+inline void spinUs(uint32_t us) {
+    const uint64_t start = qtimerTicks();
+    const uint64_t span = (static_cast<uint64_t>(us) * 96ull + 4ull) / 5ull;
+    while ((qtimerTicks() - start) < span) {}
+}
+
+// Snapshot the latest active TCS 0..2 votes so wake TCS restores exact active levels.
+void snapshotWakeVotes(SleepVoteTable &tbl) {
+    if (!gRpmhReady || !gRscVa) return;
+    const QcomRscLayout &l = gRscLayout;
+    uint32_t known = 0u;
+    for (uint32_t t = 0u; t < kActiveSets; ++t) {
+        for (uint32_t c = 0u; c < kPerSet; ++c) {
+            const uint32_t cmd = kRscTcs + l.tcs_stride * t + l.cmd_stride * c;
+            const uint32_t addr = rd32(gRscVa, cmd + l.cmd_addr);
+            const uint32_t data = rd32(gRscVa, cmd + l.cmd_data);
+            if (!addr) continue;
+            const uint32_t kind = addr >> 16;
+            if (kind != 3u && kind != 5u) continue;
+            if (kind == 5u && (data & (1u << 29)) == 0u) continue; // BCM_TCS_CMD_VALID
+            for (uint32_t i = 0u; i < tbl.count; ++i) {
+                if (tbl.v[i].addr == addr) {
+                    tbl.v[i].wakeVal = (kind == 5u) ? (data | (1u << 30)) : data;
+                    ++known;
+                    break;
+                }
+            }
+        }
+    }
+    gWakeKnownCount = known;
+}
+
+// Write next wakeup timestamp (~0ULL = no scheduled timer wakeup) to apps_rsc CONTROL TCS.
+void rscWriteNextWake(uint64_t ticks) {
+    if (!gRpmhReady || !gRscVa) return;
+    wr32(gRscVa, kRscCtlDataLo, static_cast<uint32_t>(ticks));
+    wr32(gRscVa, kRscCtlDataHi, (static_cast<uint32_t>(ticks >> 32) & 0xffffffu) | 0x80000000u);
+}
+
+// Read subsystem sleep stats from SMEM (wpss=13/605, adsp=2/606, soccp=19/607, apss=0xffff/631).
+uint32_t subsAwakeMask() {
+    if (!tb710fu_adsp_smem_peek) return 0u;
+    static constexpr struct { uint16_t host; uint16_t item; } kCheck[3] = {
+        {13u, 605u}, {2u, 606u}, {19u, 607u},
+    };
+    uint32_t awake = 0u;
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        uint32_t w[8] = {};
+        if (tb710fu_adsp_smem_peek(kCheck[i].host, kCheck[i].item, w, 8u) <= 0) continue;
+        const uint64_t in = static_cast<uint64_t>(w[2]) | (static_cast<uint64_t>(w[3]) << 32);
+        const uint64_t out = static_cast<uint64_t>(w[4]) | (static_cast<uint64_t>(w[5]) << 32);
+        if (in <= out) awake |= (1u << i);
+    }
+    return awake;
+}
+
+bool waitAdspRest() {
+    const uint64_t t0 = qtimerTicks();
+    uint32_t mask = 0u;
+    do {
+        mask = subsAwakeMask();
+        if ((mask & (1u << 1)) == 0u) break; // bit 1 = ADSP asleep
+    } while ((qtimerTicks() - t0) < 19200ull * 500ull);
+    gAdspAwakeMask = mask;
+    gAdspWaitMs = static_cast<uint32_t>((qtimerTicks() - t0) / 19200ull);
+    return (mask & (1u << 1)) == 0u;
+}
+
+bool ensureUfsMapped() {
+    if (!gUfsHcVa) gUfsHcVa = mapPageSlice(kUfsHcPhys, 0x3000u, true, &gUfsHcMap);
+    if (!gUfsGccVa) gUfsGccVa = mapPageSlice(kUfsGccPhys, 0x1000u, true, &gUfsGccMap);
+    return gUfsHcVa != nullptr && gUfsGccVa != nullptr;
+}
+
+bool ufsWaitMask(uint32_t off, uint32_t mask, uint32_t want, uint32_t limitUs) {
+    const uint64_t t0 = qtimerTicks();
+    const uint64_t lim = (static_cast<uint64_t>(limitUs) * 96ull + 4ull) / 5ull;
+    while ((rd32(gUfsHcVa, off) & mask) != want) {
+        if ((qtimerTicks() - t0) > lim) return (rd32(gUfsHcVa, off) & mask) == want;
+    }
+    return true;
+}
+
+int ufsUicCmd(uint32_t cmd, uint32_t arg1) {
+    if (!(rd32(gUfsHcVa, 0x30u) & 8u)) return -1; // HCS.UCRDY
+    wr32(gUfsHcVa, 0x20u, (1u << 10) | (1u << 6) | (1u << 5)); // IS clear
+    wr32(gUfsHcVa, 0x94u, arg1);
+    wr32(gUfsHcVa, 0x98u, 0u);
+    wr32(gUfsHcVa, 0x9cu, 0u);
+    wr32(gUfsHcVa, 0x90u, cmd);
+    if (!ufsWaitMask(0x20u, 1u << 10, 1u << 10, 100000u)) return -2;
+    return (rd32(gUfsHcVa, 0x98u) & 0xffu) != 0u ? -3 : 0;
+}
+
+int ufsHibernate(uint32_t cmd, uint32_t doneBit) {
+    const int rc = ufsUicCmd(cmd, 0u);
+    if (rc != 0) return rc;
+    if (!ufsWaitMask(0x20u, doneBit, doneBit, 100000u)) return -4;
+    const uint32_t mode = (rd32(gUfsHcVa, 0x30u) >> 8) & 7u;
+    wr32(gUfsHcVa, 0x20u, (1u << 10) | doneBit);
+    return mode <= 1u ? 0 : -5;
+}
+
+int ufsPark(int mode) {
+    if (mode <= 0 || !gUfsHcVa || (mode >= 2 && !gUfsGccVa)) return 1;
+    if (gUfsState.parked) return -10;
+    if (rd32(gUfsHcVa, 0x58u) != 0u) return -11;          // UTRLDBR busy
+    if ((rd32(gUfsHcVa, 0x30u) & 0xbu) != 0xbu) return -12; // HCS link not ready
+    gUfsState.ie = rd32(gUfsHcVa, 0x24u);
+    gUfsState.ahit = rd32(gUfsHcVa, 0x18u);
+    wr32(gUfsHcVa, 0x24u, 0u);
+    if (gUfsState.ahit != 0u) {
+        wr32(gUfsHcVa, 0x18u, 0u);
+        const uint64_t t0 = qtimerTicks();
+        while (rd32(gUfsHcVa, 0x2700u) != rd32(gUfsHcVa, 0x270cu) &&
+               (qtimerTicks() - t0) < 19200ull * 20ull) {}
+        spinUs(50u);
+    }
+    const int rc = ufsHibernate(0x17u /* DME_HIBERNATE_ENTER */, 1u << 6);
+    if (rc != 0) {
+        if (rc <= -4) (void)ufsHibernate(0x18u, 1u << 5);
+        wr32(gUfsHcVa, 0x18u, gUfsState.ahit);
+        wr32(gUfsHcVa, 0x24u, gUfsState.ie);
+        return rc;
+    }
+    gUfsState.clksGated = false;
+    if (mode >= 2 && gUfsGccVa) {
+        spinUs(110u);
+        wr32(gUfsHcVa, 0xdcu, rd32(gUfsHcVa, 0xdcu) & ~(1u << 26)); // CFG1.DEV_REF_CLK_EN = 0
+        (void)rd32(gUfsHcVa, 0xdcu);
+        for (uint32_t i = 0u; i < kUfsBranchCount; ++i) {
+            const auto &b = kSm8650UfsBranches[i];
+            gUfsState.cbcr[i] = rd32(gUfsGccVa, b.cbcr);
+            if (b.mux) {
+                gUfsState.mux[i] = rd32(gUfsGccVa, b.mux);
+                wr32(gUfsGccVa, b.mux, (gUfsState.mux[i] & ~3u) | 2u);
+            }
+            wr32(gUfsGccVa, b.cbcr, gUfsState.cbcr[i] & ~1u);
+        }
+        (void)rd32(gUfsGccVa, 0x024u);
+        gUfsState.clksGated = true;
+    }
+    gUfsState.parked = true;
+    return 0;
+}
+
+int ufsUnpark() {
+    if (!gUfsState.parked) return 1;
+    if (gUfsState.clksGated && gUfsGccVa) {
+        for (uint32_t i = kUfsBranchCount; i-- > 0u;) {
+            const auto &b = kSm8650UfsBranches[i];
+            wr32(gUfsGccVa, b.cbcr, gUfsState.cbcr[i]);
+            if (b.mux) {
+                wr32(gUfsGccVa, b.mux, gUfsState.mux[i]);
+            } else if (gUfsState.cbcr[i] & 1u) {
+                const uint64_t t0 = qtimerTicks();
+                while ((rd32(gUfsGccVa, b.cbcr) >> 31) != 0u &&
+                       (qtimerTicks() - t0) < 19200ull) {}
+            }
+        }
+        spinUs(5u);
+        wr32(gUfsHcVa, 0xdcu, rd32(gUfsHcVa, 0xdcu) | (1u << 26));
+        (void)rd32(gUfsHcVa, 0xdcu);
+        spinUs(60u);
+    }
+    gUfsState.parked = false;
+    gUfsState.clksGated = false;
+    int rc = 0;
+    for (uint32_t n = 0u; n < 3u; ++n) {
+        if (n) spinUs(1000u);
+        rc = ufsHibernate(0x18u /* DME_HIBERNATE_EXIT */, 1u << 5);
+        if (rc == 0) break;
+    }
+    wr32(gUfsHcVa, 0x18u, gUfsState.ahit);
+    wr32(gUfsHcVa, 0x24u, gUfsState.ie);
+    gUfsLinkAfter = rd32(gUfsHcVa, 0x30u);
+    if (rc == 0 && (gUfsLinkAfter & 0xbu) != 0xbu) rc = -6;
+    return rc;
 }
 
 void tcsSetsOff() {
@@ -588,9 +815,53 @@ int sleepRpmhSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
     int val = __atomic_load_n(&gSleepRpmhMode, __ATOMIC_RELAXED);
     const int err = sysctl_handle_int(oid, &val, 0, req);
     if (err || !req->newptr) return err;
-    if (val < 0 || val > 2) return EINVAL;
+    if (val < 0 || val > 3) return EINVAL;
     __atomic_store_n(&gSleepRpmhMode, val, __ATOMIC_RELEASE);
     return 0;
+}
+
+int sleepUfsSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    int val = __atomic_load_n(&gSleepUfsMode, __ATOMIC_RELAXED);
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 2) return EINVAL;
+    __atomic_store_n(&gSleepUfsMode, val, __ATOMIC_RELEASE);
+    return 0;
+}
+
+int lpmSubsSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    if (req->newptr) return EPERM;
+    static constexpr struct { const char *name; uint16_t host; uint16_t item; } kSubs[5] = {
+        {"wpss", 13u, 605u}, {"adsp", 2u, 606u}, {"adsp-isl", 2u, 613u}, {"soccp", 19u, 607u}, {"apss", 0xffffu, 631u},
+    };
+    char buf[512];
+    size_t pos = 0u;
+    const uint64_t rscWake = (gRpmhReady && gRscVa)
+        ? ((static_cast<uint64_t>(rd32(gRscVa, kRscCtlDataHi)) << 32) | rd32(gRscVa, kRscCtlDataLo))
+        : 0ull;
+    int n = snprintf(buf, sizeof(buf),
+                     "ufs=(mode=%d park=%d unpark=%d hcs=%#x) adsp_wait=%ums(m=%#x) wake_known=%u rsc_wake=%#llx",
+                     __atomic_load_n(&gSleepUfsMode, __ATOMIC_RELAXED),
+                     gUfsParkRc, gUfsUnparkRc, gUfsLinkAfter,
+                     gAdspWaitMs, gAdspAwakeMask, gWakeKnownCount,
+                     static_cast<unsigned long long>(rscWake));
+    if (n > 0) pos = static_cast<size_t>(n);
+    for (const auto &s : kSubs) {
+        uint32_t w[8] = {};
+        if (!tb710fu_adsp_smem_peek || tb710fu_adsp_smem_peek(s.host, s.item, w, 8u) <= 0) {
+            n = snprintf(buf + pos, sizeof(buf) - pos, " %s=na", s.name);
+        } else {
+            const uint64_t in = static_cast<uint64_t>(w[2]) | (static_cast<uint64_t>(w[3]) << 32);
+            const uint64_t out = static_cast<uint64_t>(w[4]) | (static_cast<uint64_t>(w[5]) << 32);
+            const uint64_t acc = static_cast<uint64_t>(w[6]) | (static_cast<uint64_t>(w[7]) << 32);
+            n = snprintf(buf + pos, sizeof(buf) - pos, " %s=%u(%llums,%s)",
+                         s.name, w[1], static_cast<unsigned long long>(acc / 19200ull),
+                         in > out ? "slp" : "up");
+        }
+        if (n <= 0 || pos + static_cast<size_t>(n) >= sizeof(buf)) break;
+        pos += static_cast<size_t>(n);
+    }
+    return SYSCTL_OUT(req, buf, pos + 1u);
 }
 
 int pmicAlarmTestSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
@@ -724,7 +995,15 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_wake_irq,
 
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_rpmh,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    nullptr, 0, sleepRpmhSysctl, "I", "RPMh sleep TCS tier: 0=off 1=bus 2=bus+rails");
+    nullptr, 0, sleepRpmhSysctl, "I", "RPMh sleep TCS tier: 0=off 1=DDR 2=buses 3=buses+rails");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_sleep_ufs,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    nullptr, 0, sleepUfsSysctl, "I", "UFS sleep park: 0=off 1=Hibern8 2=Hibern8+GCC-clocks");
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_lpm_subs,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    nullptr, 0, lpmSubsSysctl, "A", "SM8650 SMEM subsystem sleep stats, UFS park and RSC wakeup");
 
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pmic_alarm_test,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
@@ -778,6 +1057,9 @@ extern "C" void tb710fu_lpm_before_sleep(void) {
     if (depth >= 3) {
         (void)ensureRpmhInited();
     }
+    if (__atomic_load_n(&gSleepUfsMode, __ATOMIC_ACQUIRE) >= 1) {
+        (void)ensureUfsMapped();
+    }
     gAlarmRc = 1;
     const uint32_t wakeS = armcpu_sleep_wake_after(0, 0u);
     if (depth >= 1 && wakeS > 0u && gPmicAlarm.rc == 0) {
@@ -788,28 +1070,57 @@ extern "C" void tb710fu_lpm_before_sleep(void) {
     gHaveDelta = false;
 }
 
-// Masked boot-core context (secondary cores already CPU_OFF): arm OSI + RPMh sleep TCS.
+// Masked boot-core context (secondary cores already CPU_OFF): arm OSI + UFS park + RPMh sleep TCS.
 extern "C" void tb710fu_lpm_enter_masked(void) {
     const int depth = __atomic_load_n(&gSleepDepth, __ATOMIC_ACQUIRE);
+    const int rpmhMode = __atomic_load_n(&gSleepRpmhMode, __ATOMIC_ACQUIRE);
+    const int ufsMode = __atomic_load_n(&gSleepUfsMode, __ATOMIC_ACQUIRE);
     gLastOsiRc = 0;
     gLastVotesRc = 0;
     gVotesActive = 0u;
     gPmicWakeReason = 0u;
+    gUfsParkRc = 1;
+    gUfsUnparkRc = 1;
     if (gPmicArmed && gPmicKey.chn) {
         wr32(gPmicKey.chn, kSpmiIrqClear, 0xffu);
         (void)spmiWrite8(gPmicKey.chn, 0x14u, gPmicKey.bit);
     }
     readSocModes(gBefore);
+    if (ufsMode >= 1) {
+        gUfsParkRc = ufsPark(ufsMode);
+    }
+    bool osiOk = false;
     if (depth >= 2) {
-        gLastOsiRc = armcpu_sleep_set_osi(1u);
+        // Match Opd2515SleepPlan.h: toggle 0 -> 1 with bounded retry so Gunyah confirms all
+        // secondary vCPUs are OFF before entering cluster/SoC sleep.
+        int32_t rc = -1;
+        for (uint32_t tries = 0u; tries < 60u; ++tries) {
+            rc = armcpu_sleep_set_osi(0u);
+            if (rc == 0) rc = armcpu_sleep_set_osi(1u);
+            if (rc == 0) break;
+            spinUs(50u);
+        }
+        gLastOsiRc = rc;
+        osiOk = (rc == 0);
     }
     if (depth >= 3 && gRpmhReady) {
-        const int mode = __atomic_load_n(&gSleepRpmhMode, __ATOMIC_ACQUIRE);
-        if (mode >= 1) {
-            const SleepVoteTable &tbl = (mode >= 2) ? gFullTable : gBusTable;
-            const int rc = tcsSetsWrite(tbl);
-            gLastVotesRc = rc;
-            if (rc > 0) gVotesActive = 1u;
+        // Always inform AOP/RPMh that APPS has no immediate scheduled wakeup (~0ULL).
+        rscWriteNextWake(~0ULL);
+        if (rpmhMode >= 1 && osiOk) {
+            // Wait briefly for ADSP to rest before dropping bus/rail votes (prevents ADSP hang).
+            const bool adspRest = (rpmhMode >= 2) ? waitAdspRest() : true;
+            // Never drop main CX/MX rails if UFS park was requested and failed.
+            const bool ufsOk = (rpmhMode < 3) || (ufsMode == 0) || (gUfsParkRc == 0);
+            if (adspRest && ufsOk) {
+                SleepVoteTable &tbl = (rpmhMode >= 3) ? gFullTable
+                                    : (rpmhMode == 2 ? gBusTable : gDdrTable);
+                snapshotWakeVotes(tbl);
+                const int rc = tcsSetsWrite(tbl);
+                gLastVotesRc = rc;
+                if (rc > 0) gVotesActive = 1u;
+            } else {
+                gLastVotesRc = !adspRest ? -110 : -111;
+            }
         }
     }
 }
@@ -859,6 +1170,9 @@ extern "C" void tb710fu_lpm_exit_masked(void) {
     if (gVotesActive) {
         tcsSetsOff();
         gVotesActive = 0u;
+    }
+    if (gUfsState.parked) {
+        gUfsUnparkRc = ufsUnpark();
     }
     readSocModes(gAfter);
     gHaveDelta = true;
