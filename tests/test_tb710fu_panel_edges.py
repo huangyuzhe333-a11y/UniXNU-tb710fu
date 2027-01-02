@@ -17,9 +17,6 @@ def extract(source, start, end):
 
 class PanelEdges(unittest.TestCase):
     def test_edges_before_during_and_after_registration(self):
-        self.exercise_edges(1000)
-
-    def exercise_edges(self, sensor_wait_ms):
         bl = (PACKAGE / "Tb710fuInput/Tb710fuBacklightPm.cpp").read_text(encoding="utf-8")
         touch = (PACKAGE / "Tb710fuInput/Tb710fuInputProbe.cpp").read_text(encoding="utf-8")
         ssc = (PACKAGE / "Tb710fuSensors/Tb710fuSensors.cpp").read_text(encoding="utf-8")
@@ -48,6 +45,13 @@ IOLock *ensure_bl_lock() { return &lockWord; }
 void IOLockLock(IOLock *) { assert(!held); held = true; }
 bool IOLockTryLock(IOLock *) { if (held) return false; held = true; return true; }
 void IOLockUnlock(IOLock *) { assert(held); held = false; }
+void unlockDisplayTransition(IOLock *lock) { IOLockUnlock(lock); }
+bool allowIdleBlankLocked(bool, uint64_t, int) { assert(false); return false; }
+void startIdleBlankLocked(uint64_t, int) { assert(false); }
+void endIdleBlank() { assert(held); }
+struct { bool transferable; } gIdleBlank;
+bool adoptIdleBlankLocked(uint32_t *) { assert(held); return false; }
+int darkenIdlePanelLocked() { assert(false); return -1; }
 unsigned run_backlight_op(int, unsigned) { assert(held); return fail; }
 void PE_parse_boot_argn(const char *, int *, unsigned) { assert(false); }
 #define BL_LOG(...) ((void)0)
@@ -85,7 +89,7 @@ void thread_wakeup(event_t event) {
 }
 auto *optionalSensors = tb710fu_sensors_panel_changed;
 #define tb710fu_sensors_panel_changed optionalSensors
-""", extract(bl, "static void notifyPanelChange(", 'extern "C" int tb710fu_backlight_panel_get('),
+""", extract(bl, "static void notifyPanelChange(", "namespace {\nstatic void idleBlankTimeout("),
             r"""
 struct tb710fu_nvt_point { uint16_t x, y; };
 struct { int event_buf; } gChip;
@@ -176,12 +180,12 @@ int main() {
     assert(sensorWakes == 1 && touchWakes == 1 && !govWakes);
     // A QRTR arrival cannot swallow a panel edge or vice versa.
     wakeVar(&gSens.qrtrEvents, 1);
-    assert(waitVar(&gSens.qrtrEvents, TB_SENSOR_WAIT_MS) == 5 && !blocked);
+    assert(waitVar(&gSens.qrtrEvents, 1000) == 5 && !blocked);
     auto ticket = gDarkTouchEvent;
     onArm = [] { assert(!tb710fu_backlight_set_level(30)); };
     touch_wait_dark(500, ticket);
     assert(cleared == 1 && !blocked && govWakes == 1 && touchWakes == 2);
-    assert(waitVar(&gSens.qrtrEvents, TB_SENSOR_WAIT_MS) == 4);
+    assert(waitVar(&gSens.qrtrEvents, 1000) == 4);
     onArm = [] { assert(tb710fu_backlight_power(false)); };
     assert(waitVar(&gSens.qrtrEvents, 250) == 4 && cleared == 2 && !blocked);
     // Off -> on -> off during registration leaves the final state dark,
@@ -189,7 +193,7 @@ int main() {
     onArm = [] { assert(tb710fu_backlight_power(true) && tb710fu_backlight_power(false)); };
     touch_wait_dark(20, gDarkTouchEvent);
     assert(cleared == 3 && !blocked && deadline == 20 && govWakes == 2);
-    assert(waitVar(&gSens.qrtrEvents, TB_SENSOR_WAIT_MS) == 4);
+    assert(waitVar(&gSens.qrtrEvents, 1000) == 4);
     ticket = gDarkTouchEvent;
     tb710fu_double_tap_wake_set(1);
     tb710fu_double_tap_wake_set(1);
@@ -199,7 +203,7 @@ int main() {
     onBlock = [] { assert(tb710fu_backlight_power(true)); };
     touch_wait_dark(45, gDarkTouchEvent);
     assert(blocked == 1 && govWakes == 3 && !tb710fu_backlight_is_off());
-    assert(waitVar(&gSens.qrtrEvents, TB_SENSOR_WAIT_MS) == 4);
+    assert(waitVar(&gSens.qrtrEvents, 1000) == 4);
     onBlock = [] { assert(!tb710fu_backlight_set_level(0)); };
     assert(waitVar(&gSens.qrtrEvents, 250) == 4 && blocked == 2);
     optionalSensors = nullptr;
@@ -233,7 +237,7 @@ int main() {
             exe = path.with_suffix(".exe")
             compiler = shlex.split(os.environ.get("CXX", "c++"))
             flags = shlex.split(os.environ.get("CXXFLAGS", ""))
-            subprocess.run([*compiler, *flags, "-UNDEBUG", f"-DTB_SENSOR_WAIT_MS={sensor_wait_ms}", "-std=c++17",
+            subprocess.run([*compiler, *flags, "-UNDEBUG", "-std=c++17",
                             "-I", str(PACKAGE / "Tb710fuInput"), str(path),
                             "-o", str(exe)], check=True)
             subprocess.run([str(exe)], check=True)

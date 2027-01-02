@@ -31,7 +31,6 @@ PATCHES = (
     ROOT / 'patches/ufs/0016-tb710fu-stream-prdt.patch',
     DPU_SLOTS,
     ROOT / 'patches/ufs/0018-tb710fu-read-pipeline-16k.patch',
-    ROOT / 'patches/ufs/0019-tb710fu-lun4-boot-successful.patch',
     ROOT / 'patches/ufs/0020-tb710fu-prdt-match-translation-granule.patch',
     ROOT / 'patches/ufs/0021-tb710fu-drain-pipelined-reads-on-remap.patch',
     ROOT / 'patches/ufs' / DPU_SPAN,
